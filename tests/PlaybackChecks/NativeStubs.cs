@@ -9,6 +9,7 @@ namespace ManagedBass
     [Flags] public enum BassFlags { Float = 1, MixerNonStop = 2, Decode = 4, Prescan = 8, MixerChanNoRampin = 16, AutoFree = 32, MixerChanPause = 64 }
     [Flags] public enum SyncFlags { End = 1, Mixtime = 2 }
     public enum PositionFlags { Bytes }
+    public enum DataFlags { FFT256 }
     public enum ChannelAttribute { Volume }
     public delegate void SyncProcedure(int syncHandle, int channel, int data, IntPtr user);
 
@@ -17,8 +18,11 @@ namespace ManagedBass
         private static int _handle = 100;
         public static Action<int>? Creating;
         public static Action<int>? Seeking;
+        public static bool FailSeek;
         public static bool FailCreate;
         public static readonly ConcurrentDictionary<int, BassFlags> Flags = new();
+        public static readonly ConcurrentDictionary<int, long> Positions = new();
+        public static readonly ConcurrentDictionary<int, long> SeekRequests = new();
         public static readonly ConcurrentDictionary<int, bool> Freed = new();
         public static readonly ConcurrentDictionary<int, bool> Attached = new();
         public static Errors LastError => Errors.OK;
@@ -30,6 +34,7 @@ namespace ManagedBass
         public static bool PluginFree(int handle) => true;
         public static bool ChannelPlay(int handle, bool restart) => true;
         public static bool ChannelSetAttribute(int handle, ChannelAttribute attribute, float value) => true;
+        public static int ChannelGetData(int handle, float[] data, int flags) => data.Length * sizeof(float);
         public static int CreateStream(string url, long offset, long length, BassFlags flags) => Create();
         public static int CreateStream(string url, long offset, BassFlags flags, object? callback, IntPtr user) => Create();
         private static int Create()
@@ -44,8 +49,9 @@ namespace ManagedBass
         public static long ChannelSeconds2Bytes(int handle, double seconds) => (long)(seconds * 10);
         public static bool ChannelSetPosition(int handle, long value, PositionFlags flags)
         {
+            SeekRequests[handle] = value;
             if (value > 0) Seeking?.Invoke(handle);
-            return true;
+            return !FailSeek;
         }
         public static bool StreamFree(int handle) { Freed[handle] = true; return true; }
         public static bool Free() => true;
@@ -65,7 +71,7 @@ namespace ManagedBass.Mix
         }
         public static bool MixerRemoveChannel(int handle) => true;
         public static int ChannelSetSync(int handle, ManagedBass.SyncFlags flags, long value, ManagedBass.SyncProcedure callback, IntPtr user) => 1;
-        public static long ChannelGetPosition(int handle, ManagedBass.PositionFlags flags) => 0;
+        public static long ChannelGetPosition(int handle, ManagedBass.PositionFlags flags) => ManagedBass.Bass.Positions.GetValueOrDefault(handle);
         public static ManagedBass.BassFlags ChannelFlags(int handle, ManagedBass.BassFlags flags, ManagedBass.BassFlags mask)
         {
             return ManagedBass.Bass.Flags.AddOrUpdate(handle, flags, (_, old) => (old & ~mask) | flags);
