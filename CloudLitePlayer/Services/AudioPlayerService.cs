@@ -487,6 +487,14 @@ public class AudioPlayerService : IDisposable
         return Mode;
     }
 
+    /// <summary>取消旧预加载；手动切歌可保留目标曲目的热切句柄。</summary>
+    public void InvalidatePreload(long? preserveTrackId = null)
+    {
+        _preloadCts?.Cancel();
+        _engine.ClearPreload(preserveTrackId);
+        _prefetchTriggeredForTrackId = 0;
+    }
+
     public void SwitchQualityKeepingPosition(TrackItem track, string url, TimeSpan position, bool wasPlaying, bool isLocalFile = false)
     {
         CancelFadeOut();

@@ -271,12 +271,22 @@ public sealed class BassGaplessEngine : IDisposable
         }
 
         int oldNext = 0;
+        bool committed = false;
         lock (_lock)
         {
-            oldNext = _nextHandle;
-            _nextHandle = newHandle;
-            _nextTrack = track;
-            _nextDurationSec = newDur;
+            if (!ct.IsCancellationRequested && !_disposed)
+            {
+                oldNext = _nextHandle;
+                _nextHandle = newHandle;
+                _nextTrack = track;
+                _nextDurationSec = newDur;
+                committed = true;
+            }
+        }
+        if (!committed)
+        {
+            Bass.StreamFree(newHandle);
+            return false;
         }
 
         if (oldNext != 0)
@@ -528,11 +538,13 @@ public sealed class BassGaplessEngine : IDisposable
             _ = Task.Run(() => Bass.StreamFree(oldCur));
     }
 
-    public void ClearPreload()
+    public void ClearPreload(long? preserveTrackId = null)
     {
         int oldNext;
         lock (_lock)
         {
+            if (preserveTrackId.HasValue && _nextHandle != 0 && _nextTrack?.Id == preserveTrackId.Value)
+                return;
             oldNext = _nextHandle;
             _nextHandle = 0;
             _nextTrack = null;

@@ -3113,6 +3113,22 @@
                                     </Grid>
                                     <TextBlock Text="BASS 48kHz Float32 · 0ms 无缝连播" HorizontalAlignment="Right" FontSize="11"
                                                Foreground="{DynamicResource ThemeAccentBrush}" FontWeight="Medium"/>
+                                    <Border Height="1" Background="{DynamicResource ThemeBorderBrush}" Margin="0,12,0,10"/>
+                                    <Grid Margin="0,0,0,10">
+                                        <TextBlock Text="网易云音乐播放音质" FontSize="13" Foreground="{DynamicResource ThemeTextPrimary}" VerticalAlignment="Center"/>
+                                        <Button x:Name="SettingsNeteaseQualityBtn" Content="极高 ›" Tag="Netease" HorizontalAlignment="Right"
+                                                Padding="12,6" FontSize="12" Background="{DynamicResource ThemeSurfaceBrush}"
+                                                Foreground="{DynamicResource ThemeTextPrimary}" Style="{StaticResource IconButtonStyle}" Click="SettingsQuality_Click"/>
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <TextBlock Text="QQ 音乐播放音质" FontSize="13" Foreground="{DynamicResource ThemeTextPrimary}" VerticalAlignment="Center"/>
+                                        <Button x:Name="SettingsQQQualityBtn" Content="HQ 高品质 ›" Tag="QQ" HorizontalAlignment="Right"
+                                                Padding="12,6" FontSize="12" Background="{DynamicResource ThemeSurfaceBrush}"
+                                                Foreground="{DynamicResource ThemeTextPrimary}" Style="{StaticResource IconButtonStyle}" Click="SettingsQuality_Click"/>
+                                    </Grid>
+                                    <TextBlock x:Name="SettingsQualityStatusText" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource ThemeTextSecondary}"/>
+                                    <TextBlock Text="保留所选目标；账号权益或曲目缺档时自动使用可播音质。" TextWrapping="Wrap" Margin="0,5,0,0"
+                                               FontSize="11" Foreground="{DynamicResource ThemeTextSecondary}"/>
                                 </StackPanel>
                             </Border>
 
@@ -3162,7 +3178,7 @@
                                 <StackPanel>
                                     <Grid Margin="0,0,0,10">
                                         <StackPanel VerticalAlignment="Center">
-                                            <TextBlock Text="网易云音乐" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextPrimary}"/>
+                                            <TextBlock Text="网易云音乐 · PC 客户端登录" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextPrimary}"/>
                                             <TextBlock x:Name="SettingsNeteaseAccountText" Text="未登录" FontSize="11" Foreground="{DynamicResource ThemeTextSecondary}"/>
                                         </StackPanel>
                                         <Button x:Name="SettingsNeteaseAuthBtn" Content="扫码登录" HorizontalAlignment="Right" Padding="12,5" FontSize="11.5"
