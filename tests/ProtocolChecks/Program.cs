@@ -7,7 +7,7 @@ using System.Text.Json;
 using CloudLitePlayer.Models;
 using CloudLitePlayer.Services;
 
-internal static class Program
+internal static partial class Program
 {
     private static int _passed;
     private static void Check(bool value, string message)
@@ -25,10 +25,11 @@ internal static class Program
         Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
     };
     private static object Empty => new { code = 200, data = Array.Empty<object>() };
-    private static object Song(string level = "exhigh", int br = 320000, object? trial = null) => new
+    private static object Song(string level = "exhigh", int br = 320000, object? trial = null,
+        long songId = 101, string url = "https://m801.music.126.net/song.flac") => new
     {
         code = 200,
-        data = new[] { new { id = 101L, url = "https://m801.music.126.net/song.flac", level, br, size = 12345L, freeTrialInfo = trial } }
+        data = new[] { new { id = songId, url, level, br, size = 12345L, freeTrialInfo = trial } }
     };
     private static Dictionary<string, string> Form(string text) => text.Split('&').Select(part => part.Split('=', 2))
         .ToDictionary(part => WebUtility.UrlDecode(part[0]), part => WebUtility.UrlDecode(part.Length == 2 ? part[1] : ""));
@@ -731,6 +732,7 @@ internal static class Program
                     finally { Directory.Delete(directory, recursive: true); }
                 }
             });
+            await RunSongUrlRefreshChecks();
             await RunAudioChecks();
             Console.WriteLine($"{_passed} checks passed; all HTTP was handled in memory.");
             return 0;

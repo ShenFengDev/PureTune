@@ -32,7 +32,8 @@ public class NeteaseApiClient : IDisposable
     // Read and update this generation only under _sessionLock.
     private long _identityGeneration;
     private QrCandidate? _qrCandidate;
-    private readonly Dictionary<string, (string Url, string? Level, long Size, DateTime ExpiresAt)> _urlCache = new();
+    private readonly Dictionary<(long SongId, AudioQuality Quality), (string Url, string? Level, long Size, DateTime ExpiresAt)> _urlCache = new();
+    private readonly Dictionary<long, long> _urlCacheVersions = new();
     private readonly object _urlCacheLock = new();
 
     private sealed class QrCandidate
@@ -113,7 +114,11 @@ public class NeteaseApiClient : IDisposable
     private void ClearUrlCache()
     {
         var revision = Interlocked.Increment(ref _sessionRevision);
-        lock (_urlCacheLock) _urlCache.Clear();
+        lock (_urlCacheLock)
+        {
+            _urlCache.Clear();
+            _urlCacheVersions.Clear();
+        }
         var subscribers = SessionChanged?.GetInvocationList();
         if (subscribers == null) return;
         ThreadPool.QueueUserWorkItem(_ =>
@@ -1602,18 +1607,44 @@ public class NeteaseApiClient : IDisposable
 
     #region Song URL & Lyrics
 
-    public async Task<(string? Url, string? Level, long Size)> GetSongUrlAsync(long songId, AudioQuality quality, CancellationToken ct = default)
+    public Task<(string? Url, string? Level, long Size)> GetSongUrlAsync(long songId, AudioQuality quality, CancellationToken ct = default) =>
+        GetSongUrlCoreAsync(songId, quality, forceRefresh: false, ct);
+
+    /// <summary>Resolve a new signed URL after a stream fails. Invalidates every quality for this song,
+    /// including resolutions already in flight, without changing the account/session revision.</summary>
+    public Task<(string? Url, string? Level, long Size)> RefreshSongUrlAsync(long songId, AudioQuality quality, CancellationToken ct = default) =>
+        GetSongUrlCoreAsync(songId, quality, forceRefresh: true, ct);
+
+    /// <summary>Invalidate this song's cached URLs and prevent older in-flight requests from repopulating them.</summary>
+    public void InvalidateSongUrl(long songId)
+    {
+        if (songId <= 0) return;
+        lock (_urlCacheLock) InvalidateSongUrlUnderLock(songId);
+    }
+
+    private void InvalidateSongUrlUnderLock(long songId)
+    {
+        _urlCacheVersions[songId] = _urlCacheVersions.GetValueOrDefault(songId) + 1;
+        foreach (var key in _urlCache.Keys.Where(key => key.SongId == songId).ToArray()) _urlCache.Remove(key);
+    }
+
+    private async Task<(string? Url, string? Level, long Size)> GetSongUrlCoreAsync(long songId, AudioQuality quality,
+        bool forceRefresh, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (songId <= 0) return (null, null, 0);
-        var cacheKey = $"{songId}_{quality}";
-        long revision;
+        var cacheKey = (SongId: songId, Quality: quality);
+        long revision, cacheVersion;
         lock (_sessionLock)
         {
             revision = _sessionRevision;
             lock (_urlCacheLock)
+            {
+                if (forceRefresh) InvalidateSongUrlUnderLock(songId);
+                cacheVersion = _urlCacheVersions.GetValueOrDefault(songId);
                 if (_urlCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > DateTime.UtcNow)
                     return (cached.Url, cached.Level, cached.Size);
+            }
         }
         var result = await FetchSongUrlCoreAsync(songId, quality, ct);
         if (result.Url != null)
@@ -1630,9 +1661,12 @@ public class NeteaseApiClient : IDisposable
         {
             // A login/logout while resolving invalidates even an otherwise valid signed URL.
             if (revision != _sessionRevision) return (null, null, 0);
-            if (!string.IsNullOrEmpty(result.Url))
+            lock (_urlCacheLock)
             {
-                lock (_urlCacheLock)
+                // A reconnect can supersede a request without changing the session. Do not return
+                // or cache its old signed URL, even when it finishes after the fresh request.
+                if (cacheVersion != _urlCacheVersions.GetValueOrDefault(songId)) return (null, null, 0);
+                if (!string.IsNullOrEmpty(result.Url))
                 {
                     if (_urlCache.Count > 30) _urlCache.Clear();
                     _urlCache[cacheKey] = (result.Url, result.Level, result.Size, DateTime.UtcNow.AddMinutes(12));

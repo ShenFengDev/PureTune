@@ -107,7 +107,7 @@ public partial class MainWindow
                         return value with { Url = null, Error = $"音质缓冲失败，已保存目标「{target}」，继续当前播放" };
                     // 每次提交读取进度；同一请求的原生重试保留最新播放/暂停意图。
                     bool started = await _player.SwitchQualityKeepingPositionAsync(track, value.Url,
-                        _player.Position, _player.IsPlaying, local,
+                        _player.Position, _player.PlayWhenReady, local,
                         isValid: () => IsPlaybackCurrent(value.Key), cancellationToken: token);
                     token.ThrowIfCancellationRequested();
                     if (!started && IsPlaybackCurrent(value.Key) && !local)
@@ -119,7 +119,7 @@ public partial class MainWindow
                         if (string.IsNullOrEmpty(value.Url) || !File.Exists(value.Url))
                             return value with { Url = null, Error = $"音质缓冲失败，已保存目标「{target}」，继续当前播放" };
                         started = await _player.SwitchQualityKeepingPositionAsync(track, value.Url,
-                            _player.Position, _player.IsPlaying, isLocalFile: true,
+                            _player.Position, _player.PlayWhenReady, isLocalFile: true,
                             isValid: () => IsPlaybackCurrent(value.Key), cancellationToken: token);
                         token.ThrowIfCancellationRequested();
                         if (started) _bufferedAudio[value.Key] = new(value.Url, value.ActualQuality);

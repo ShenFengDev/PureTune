@@ -10,6 +10,7 @@
     <!-- Link only protocol dependencies so these checks never rebuild the running WPF app. -->
     <Compile Include="../../CloudLitePlayer/Models/MusicModels.cs" Link="Models/MusicModels.cs" />
     <Compile Include="../../CloudLitePlayer/Services/NeteaseApiClient.cs" Link="Services/NeteaseApiClient.cs" />
+    <Compile Include="../../CloudLitePlayer/Services/QQMusicApiClient.cs" Link="Services/QQMusicApiClient.cs" />
     <Compile Include="../../CloudLitePlayer/Services/NeteaseAudioUrlPolicy.cs" Link="Services/NeteaseAudioUrlPolicy.cs" />
     <Compile Include="../../CloudLitePlayer/Services/NeteaseCrypto.cs" Link="Services/NeteaseCrypto.cs" />
     <Compile Include="../../CloudLitePlayer/Services/LrcParser.cs" Link="Services/LrcParser.cs" />

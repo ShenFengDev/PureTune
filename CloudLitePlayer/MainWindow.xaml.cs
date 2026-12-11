@@ -305,7 +305,8 @@ public partial class MainWindow : Window
         _player.PlayStateChanged += OnPlayStateChanged;
         _player.PositionUpdated += OnPositionUpdated;
         _player.PlaybackError += msg => Dispatcher.Invoke(() => ShowToast($"播放失败：{msg}"));
-        _player.RequestPlayTrack += track => Dispatcher.Invoke(async () => await PlayTrackAsync(track));
+        _player.RequestPlayTrack += track => Dispatcher.Invoke(async () =>
+            await PlayTrackAsync(track, _player.GetResumePosition(track)?.TotalSeconds ?? 0));
         _player.GaplessTrackAdvanced += track => Dispatcher.Invoke(async () => await OnGaplessTrackAdvancedAsync(track));
         _player.RequestNextPrefetch += next => Dispatcher.Invoke(async () => await PrefetchNextTrackWithSkipAsync(next));
         _player.PlaybackOrderChanged += OnPlaybackOrderChanged;
@@ -4586,9 +4587,10 @@ public partial class MainWindow : Window
         _player.InvalidateStalePreload();
     }
 
-    private async Task<PlaybackResolution> ResolvePlayUrlAsync(TrackItem track, PlaybackCacheKey key, CancellationToken ct)
+    private async Task<PlaybackResolution> ResolvePlayUrlAsync(TrackItem track, PlaybackCacheKey key, CancellationToken ct,
+        bool forceRefresh = false)
     {
-        if (_prefetchedUrl is { } cached && cached.Resolution.Key.IsTrack(track)
+        if (!forceRefresh && _prefetchedUrl is { } cached && cached.Resolution.Key.IsTrack(track)
             && cached.Resolution.Key.Quality == key.Quality && IsPlaybackCurrent(cached.Resolution.Key)
             && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(5))
         {
@@ -4604,7 +4606,7 @@ public partial class MainWindow : Window
             DiagnosticLogger.Info("QQFallback", $"QQ url unavailable for '{track.Name}' ({qqErr}), trying NetEase match");
             var fallbackKey = key with { NeteaseSessionRevision = _api.SessionRevision,
                 NeteaseFallbackRevision = _playbackRevisions.Get(MusicSource.Netease) };
-            var (neFallbackUrl, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
+            var (neFallbackUrl, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct, forceRefresh);
             if (!string.IsNullOrEmpty(neFallbackUrl))
             {
                 DiagnosticLogger.Info("QQFallback", $"Matched NetEase fallback for '{track.Name}'");
@@ -4618,14 +4620,17 @@ public partial class MainWindow : Window
             return new(fallbackKey, null, Error: qqErr);
         }
 
-        var (url, level, _) = await _api.GetSongUrlAsync(track.Id, key.Quality, ct);
+        var (url, level, _) = forceRefresh
+            ? await _api.RefreshSongUrlAsync(track.Id, key.Quality, ct)
+            : await _api.GetSongUrlAsync(track.Id, key.Quality, ct);
         return new(key, url, AudioQualityExtensions.FromApiLevel(level));
     }
 
     /// <summary>
     /// 当 QQ 音乐某曲目无法获取明文播放直链时，按歌名+歌手在网易云搜索最相近的可用曲目作为自动兜底。
     /// </summary>
-    private async Task<(string? Url, AudioQuality? ActualQuality)> TryMatchNeteaseFallbackUrlAsync(TrackItem qqTrack, AudioQuality quality, CancellationToken ct)
+    private async Task<(string? Url, AudioQuality? ActualQuality)> TryMatchNeteaseFallbackUrlAsync(TrackItem qqTrack, AudioQuality quality, CancellationToken ct,
+        bool forceRefresh = false)
     {
         try
         {
@@ -4685,7 +4690,9 @@ public partial class MainWindow : Window
             foreach (var item in ranked)
             {
                 if (ct.IsCancellationRequested) return (null, null);
-                var (neUrl, level, _) = await _api.GetSongUrlAsync(item.Track.Id, quality, ct);
+                var (neUrl, level, _) = forceRefresh
+                    ? await _api.RefreshSongUrlAsync(item.Track.Id, quality, ct)
+                    : await _api.GetSongUrlAsync(item.Track.Id, quality, ct);
                 if (!string.IsNullOrEmpty(neUrl))
                     return (neUrl, AudioQualityExtensions.FromApiLevel(level));
             }
@@ -5023,7 +5030,8 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _audioPrefetchCts;
     private PlaybackCacheKey? _audioPrefetchKey;
 
-    private async Task<PlaybackResolution> PrepareBufferedPlaybackAsync(TrackItem track, PlaybackResolution resolved, CancellationToken ct)
+    private async Task<PlaybackResolution> PrepareBufferedPlaybackAsync(TrackItem track, PlaybackResolution resolved, CancellationToken ct,
+        bool forceRefresh = false)
     {
         if (_bufferedAudio.TryGetValue(resolved.Key, out var cached) && File.Exists(cached.Path))
             return resolved with { Url = cached.Path, ActualQuality = cached.ActualQuality };
@@ -5041,7 +5049,7 @@ public partial class MainWindow : Window
         {
             var fallbackKey = resolved.Key with { NeteaseSessionRevision = _api.SessionRevision,
                 NeteaseFallbackRevision = _playbackRevisions.Get(MusicSource.Netease) };
-            var (fallback, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
+            var (fallback, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct, forceRefresh);
             if (!string.IsNullOrEmpty(fallback))
             {
                 file = await _api.DownloadAudioToTempFileAsync(fallback, track.Id, ct);
@@ -5173,7 +5181,7 @@ public partial class MainWindow : Window
     private async Task ReconnectCurrentTrackAsync(TrackItem track, TimeSpan resumePos)
     {
         var parentCts = _playTrackCts;
-        if (parentCts == null || IsStaleFallback(track, parentCts) || !_player.IsPlaying)
+        if (parentCts == null || IsStaleFallback(track, parentCts) || !_player.PlayWhenReady)
             return;
 
         _reconnectCts?.Cancel();
@@ -5188,7 +5196,7 @@ public partial class MainWindow : Window
         bool beganNativeOpen = false;
         void EnsureCurrentRequest()
         {
-            if (!IsCurrentRequest() || (!beganNativeOpen && (transportRevision != _transportRevision || !_player.IsPlaying)))
+            if (!IsCurrentRequest() || (!beganNativeOpen && (transportRevision != _transportRevision || !_player.PlayWhenReady)))
                 throw new OperationCanceledException(ct);
         }
 
@@ -5222,7 +5230,7 @@ public partial class MainWindow : Window
                             token.ThrowIfCancellationRequested();
                             if (started || !IsPlaybackCurrent(value.Key)) return value;
                             EnsureCurrentRequest();
-                            var buffered = await PrepareBufferedPlaybackAsync(track, value, token);
+                            var buffered = await PrepareBufferedPlaybackAsync(track, value, token, forceRefresh: true);
                             token.ThrowIfCancellationRequested();
                             EnsureCurrentRequest();
                             if (!IsPlaybackCurrent(buffered.Key)) return buffered;
@@ -5289,7 +5297,7 @@ public partial class MainWindow : Window
         Task<PlaybackResolution> ResolveReconnectUrlAsync(PlaybackCacheKey key, CancellationToken token)
         {
             EnsureCurrentRequest();
-            return ResolvePlayUrlAsync(track, key, token);
+            return ResolvePlayUrlAsync(track, key, token, forceRefresh: true);
         }
     }
 
@@ -5827,7 +5835,7 @@ public partial class MainWindow : Window
             return;
         e.Handled = true;
         var target = TimeSpan.FromMilliseconds(_currentChorusStartMs);
-        _player.Seek(target);
+        SeekCurrentTrack(target);
         if (_currentChorusRatio >= 0)
         {
             _currentProgressRatio = _currentChorusRatio;
@@ -5983,7 +5991,7 @@ public partial class MainWindow : Window
         if (sender is FrameworkElement fe && fe.Tag is LyricLine line)
         {
             _manualScrollUntil = DateTime.MinValue;
-            _player.Seek(line.Time);
+            SeekCurrentTrack(line.Time);
         }
     }
 
@@ -7017,10 +7025,23 @@ public partial class MainWindow : Window
             if (seekNow)
             {
                 _manualScrollUntil = DateTime.MinValue;
-                _player.Seek(target);
+                SeekCurrentTrack(target);
                 _smtc?.UpdateTimeline(target, _player.Duration);
             }
         }
+    }
+
+    private void SeekCurrentTrack(TimeSpan position)
+    {
+        bool reconnecting = _reconnectCts != null;
+        if (reconnecting)
+        {
+            ++_transportRevision;
+            _reconnectCts?.Cancel();
+        }
+        _player.Seek(position);
+        if (reconnecting && _player.PlayWhenReady && _player.CurrentTrack is TrackItem track)
+            _ = ReconnectCurrentTrackAsync(track, _player.GetResumePosition(track) ?? position);
     }
 
     private bool _syncingVolume;
@@ -10542,7 +10563,7 @@ public partial class MainWindow : Window
                 }
                 else if (_player.CurrentTrack != null)
                 {
-                    _player.Seek(_player.Position + TimeSpan.FromSeconds(5));
+                    SeekCurrentTrack(_player.Position + TimeSpan.FromSeconds(5));
                     e.Handled = true;
                 }
                 break;
@@ -10555,7 +10576,7 @@ public partial class MainWindow : Window
                 }
                 else if (_player.CurrentTrack != null)
                 {
-                    _player.Seek(_player.Position - TimeSpan.FromSeconds(5));
+                    SeekCurrentTrack(_player.Position - TimeSpan.FromSeconds(5));
                     e.Handled = true;
                 }
                 break;

@@ -51,7 +51,9 @@ namespace ManagedBass
         {
             SeekRequests[handle] = value;
             if (value > 0) Seeking?.Invoke(handle);
-            return !FailSeek;
+            if (FailSeek) return false;
+            Positions[handle] = value;
+            return true;
         }
         public static bool StreamFree(int handle) { Freed[handle] = true; return true; }
         public static bool Free() => true;
@@ -76,7 +78,11 @@ namespace ManagedBass.Mix
         {
             return ManagedBass.Bass.Flags.AddOrUpdate(handle, flags, (_, old) => (old & ~mask) | flags);
         }
-        public static bool ChannelSetPosition(int handle, long value, ManagedBass.PositionFlags flags) => true;
+        public static bool ChannelSetPosition(int handle, long value, ManagedBass.PositionFlags flags)
+        {
+            ManagedBass.Bass.Positions[handle] = value;
+            return true;
+        }
     }
 }
 

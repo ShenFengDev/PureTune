@@ -40,6 +40,8 @@ internal static class Program
                 }
             }
 
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+            Run(nameof(CheckReconnectTransport), CheckReconnectTransport);
             Run(nameof(CheckPlayingFlags), CheckPlayingFlags);
             Run(nameof(CheckTrackChanges), CheckTrackChanges);
             Run(nameof(CheckZeroTrackChanges), CheckZeroTrackChanges);
@@ -49,7 +51,7 @@ internal static class Program
                 Console.Error.WriteLine($"UI checks failed ({failures} groups, {_checks} assertions passed).");
                 return 1;
             }
-            Console.WriteLine($"UI checks passed ({_checks} assertions): real MainWindow XAML, source + ID highlighting and titles, duplicate identity, ID zero, prefetch invalidation; no Loaded/Closing, playback, or music HTTP clients.");
+            Console.WriteLine($"UI checks passed ({_checks} assertions): real MainWindow XAML, source + ID highlighting and titles, duplicate identity, ID zero, prefetch invalidation and reconnect transport; no Loaded/Closing, playback, or music HTTP clients.");
             return 0;
         }
         catch (Exception error)
@@ -181,6 +183,69 @@ internal static class Program
         }
         finally { Set(window, "_audioPrefetchCts", null); }
         Console.WriteLine("PASS OnPlaybackOrderChanged: revision advances, pending audio is cancelled and cached URL/key are cleared");
+    }
+
+    private static void CheckReconnectTransport(WindowFixture fixture)
+    {
+        var window = fixture.Window;
+        var player = (AudioPlayerService)Get(window, "_player")!;
+        var track = Track(MusicSource.Netease, 51, "Interrupted track");
+        track.DurationMs = 100000;
+        fixture.Select(track, [track]);
+        using var parent = new CancellationTokenSource();
+        Set(window, "_playTrackCts", parent);
+        // 模拟原生重连尚未提交：实际 Playing=false，用户意图仍为播放。
+        Set(player, "_playWhenReady", true);
+        Set(player, "_pendingGeneration", 1L);
+        try
+        {
+            var reconnect = (Task)typeof(MainWindow).GetMethod("ReconnectCurrentTrackAsync", InstanceMembers)!
+                .Invoke(window, [track, TimeSpan.FromSeconds(30)])!;
+            Check(Get(window, "_reconnectCts") != null && !player.IsPlaying && player.PlayWhenReady,
+                "real reconnect accepts pending play intent without a playing native stream");
+            Call(window, "PlayPauseBtn_Click", window, new RoutedEventArgs());
+            PumpUntil(() => reconnect.IsCompleted);
+            reconnect.GetAwaiter().GetResult();
+            Check(!player.PlayWhenReady && Get(window, "_reconnectCts") == null && Get(window, "_pendingResumeTrack") == null,
+                "pause during real reconnect backoff exits without opening HTTP or treating pause as resume");
+
+            Set(player, "_playWhenReady", true);
+            var beforeSeek = (Task)typeof(MainWindow).GetMethod("ReconnectCurrentTrackAsync", InstanceMembers)!
+                .Invoke(window, [track, TimeSpan.FromSeconds(30)])!;
+            var oldCts = (CancellationTokenSource)Get(window, "_reconnectCts")!;
+            var oldToken = oldCts.Token;
+            Call(window, "SeekCurrentTrack", TimeSpan.FromSeconds(45));
+            Check(oldToken.IsCancellationRequested && Get(window, "_reconnectCts") is CancellationTokenSource afterSeek &&
+                  !ReferenceEquals(oldCts, afterSeek) && (int)Get(window, "_transportRevision")! == 2,
+                "real seek cancels old reconnect and advances transport before restarting");
+            Check(player.GetResumePosition(track) == TimeSpan.FromSeconds(45) &&
+                  fixture.Control<TextBlock>("ToastText").Text.Contains("0:45"),
+                "restarted reconnect receives the new seek position instead of the stale EOF position");
+            parent.Cancel();
+            PumpUntil(() => beforeSeek.IsCompleted && Get(window, "_reconnectCts") == null);
+            beforeSeek.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            parent.Cancel();
+            ((CancellationTokenSource?)Get(window, "_toastCts"))?.Cancel();
+            Set(window, "_playTrackCts", null);
+            Set(player, "_pendingGeneration", 0L);
+            Set(player, "_playWhenReady", false);
+        }
+        Console.WriteLine("PASS real MainWindow reconnect: pending intent, backoff pause, seek cancellation and new position; no music HTTP");
+    }
+
+    private static void PumpUntil(Func<bool> completed)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!completed() && DateTime.UtcNow < deadline)
+        {
+            var frame = new DispatcherFrame();
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => frame.Continue = false));
+            Dispatcher.PushFrame(frame);
+        }
+        if (!completed()) throw new TimeoutException("MainWindow reconnect did not settle");
     }
 
     private static TrackItem Track(MusicSource source, long id, string name) => new()
