@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="../../CloudLitePlayer/Models/MusicModels.cs" Link="Production/MusicModels.cs" />
     <Compile Include="../../CloudLitePlayer/Services/PlaybackPreparation.cs" Link="Production/PlaybackPreparation.cs" />
+    <Compile Include="../../CloudLitePlayer/Services/AudioPlayerService.cs" Link="Production/AudioPlayerService.cs" />
     <Compile Include="../../CloudLitePlayer/Services/BassGaplessEngine.cs" Link="Production/BassGaplessEngine.cs" />
   </ItemGroup>
 </Project>

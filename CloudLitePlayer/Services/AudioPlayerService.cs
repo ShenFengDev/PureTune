@@ -26,13 +26,30 @@ public class AudioPlayerService : IDisposable
     private TimeSpan? _pendingSeekTarget;
     private DateTime _seekHoldUntil = DateTime.MinValue;
     private bool _uiUpdatesSuspended;
+    private bool _disposed;
     private long _prefetchTriggeredForTrackId;
+    private long _playbackGeneration;
+    private long _pendingGeneration;
+    private bool _playWhenReady;
+    private CancellationToken _logicalRequestToken;
+    private (MusicSource Source, long Id)? _logicalRequestTrack;
+    private PlayMode _mode = PlayMode.Sequential;
 
     public TrackItem? CurrentTrack => (_currentIndex >= 0 && _currentIndex < _queue.Count) ? _queue[_currentIndex] : null;
     public IReadOnlyList<TrackItem> Queue => _queue;
     public bool IsPlaying { get; private set; }
     public bool IsFadingOut { get; private set; }
-    public PlayMode Mode { get; set; } = PlayMode.Sequential;
+    public PlayMode Mode
+    {
+        get => _mode;
+        set
+        {
+            if (_mode == value) return;
+            _mode = value;
+            InvalidatePreload();
+            PlaybackOrderChanged?.Invoke();
+        }
+    }
     public AudioQuality Quality { get; set; } = AudioQuality.ExHigh;
     public int PauseFadeMs { get; set; } = 650;
     public bool NetworkStreamingUnsupported => false;
@@ -73,6 +90,7 @@ public class AudioPlayerService : IDisposable
     public event Action<TrackItem>? GaplessTrackAdvanced;
     public event Action<TrackItem>? RequestNextPrefetch;
     public event Action<TrackItem, string>? StreamPlaybackFailed;
+    public event Action? PlaybackOrderChanged;
 
     public AudioPlayerService()
     {
@@ -84,10 +102,11 @@ public class AudioPlayerService : IDisposable
             _dispatcher.BeginInvoke(() => TrackFinished?.Invoke(track, secs));
         };
 
-        _engine.GaplessAdvanced += nextTrack =>
+        _engine.GaplessAdvancedForPlayback += (nextTrack, generation, transition) =>
         {
             _dispatcher.BeginInvoke(() =>
             {
+                if (generation != _playbackGeneration || !_engine.IsCurrentTransition(transition)) return;
                 _prefetchTriggeredForTrackId = 0;
                 foreach (var t in _queue) t.IsPlaying = false;
                 var idx = _queue.FindIndex(t => t.Id == nextTrack.Id && t.Source == nextTrack.Source);
@@ -101,22 +120,23 @@ public class AudioPlayerService : IDisposable
                     nextTrack.IsPlaying = true;
                 }
 
-                IsPlaying = true;
-                if (!_uiUpdatesSuspended)
+                _playWhenReady = IsPlaying = _engine.IsPlaying;
+                if (IsPlaying && !_uiUpdatesSuspended)
                     _timer?.Start();
 
                 PositionUpdated?.Invoke(TimeSpan.Zero, Duration);
                 TrackChanged?.Invoke(nextTrack);
-                PlayStateChanged?.Invoke(true);
+                PlayStateChanged?.Invoke(IsPlaying);
                 GaplessTrackAdvanced?.Invoke(nextTrack);
             });
         };
 
-        _engine.TrackEndedWithoutNext += _ =>
+        _engine.TrackEndedForPlayback += (_, generation, transition) =>
         {
             _dispatcher.BeginInvoke(() =>
             {
-                IsPlaying = false;
+                if (generation != _playbackGeneration || !_engine.IsCurrentTransition(transition)) return;
+                _playWhenReady = IsPlaying = false;
                 _timer?.Stop();
                 PlayStateChanged?.Invoke(false);
 
@@ -126,13 +146,14 @@ public class AudioPlayerService : IDisposable
             });
         };
 
-        _engine.PlaybackFailed += (track, url, err) =>
+        _engine.PlaybackFailedForPlayback += (track, url, err, generation) =>
         {
             _dispatcher.BeginInvoke(() =>
             {
-                IsPlaying = false;
-                _timer?.Stop();
-                PlayStateChanged?.Invoke(false);
+                if (generation != _playbackGeneration) return;
+                IsPlaying = _engine.HasLoadedTrack(track) && _engine.IsPlaying;
+                if (IsPlaying) _timer?.Start(); else _timer?.Stop();
+                PlayStateChanged?.Invoke(IsPlaying);
                 if (!string.IsNullOrEmpty(url) &&
                     (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                      url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
@@ -185,22 +206,33 @@ public class AudioPlayerService : IDisposable
 
     public void SetQueueAndSelect(IEnumerable<TrackItem> tracks, TrackItem selected)
     {
+        var replacement = tracks.ToList();
+        bool changed = !_queue.SequenceEqual(replacement) || CurrentTrack?.Id != selected.Id || CurrentTrack?.Source != selected.Source;
         foreach (var t in _queue) t.IsPlaying = false;
-        _queue = tracks.ToList();
+        _queue = replacement;
         _currentIndex = _queue.FindIndex(t => t.Id == selected.Id && t.Source == selected.Source);
         if (_currentIndex < 0 && _queue.Count > 0)
             _currentIndex = 0;
-        _engine.ClearPreload();
-        _prefetchTriggeredForTrackId = 0;
+        InvalidatePreload();
+        if (changed) PlaybackOrderChanged?.Invoke();
     }
 
     public void AppendToQueue(IEnumerable<TrackItem> tracks)
     {
         var existingIds = _queue.Select(t => (t.Source, t.Id)).ToHashSet();
+        bool changed = false;
         foreach (var t in tracks)
         {
             if (existingIds.Add((t.Source, t.Id)))
+            {
                 _queue.Add(t);
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            InvalidatePreload();
+            PlaybackOrderChanged?.Invoke();
         }
     }
 
@@ -219,7 +251,12 @@ public class AudioPlayerService : IDisposable
     {
         CancelFadeOut();
         _pendingSeekTarget = null;
+        ++_playbackGeneration;
+        _pendingGeneration = 0;
+        _playWhenReady = false;
+        _logicalRequestTrack = null;
         _playCts?.Cancel();
+        InvalidatePreload();
         _engine.SilenceAndDetachCurrent();
         IsPlaying = false;
         _timer.Stop();
@@ -239,16 +276,24 @@ public class AudioPlayerService : IDisposable
         _preloadCts = new CancellationTokenSource();
         var ct = _preloadCts.Token;
         _preloadIsValid = isValid;
+        _ = PreloadAsync();
 
-        _ = Task.Run(async () =>
+        async Task PreloadAsync()
         {
-            try { await _engine.PreloadNextAsync(track, url, isLocalFile, ct, isValid).ConfigureAwait(false); }
-            catch { }
-        }, ct);
+            // 同步进入引擎，先捕获预加载代次，再把原生开流移到后台。
+            try { await _engine.PreloadNextAsync(track, url, isLocalFile, ct, isValid); }
+            catch (OperationCanceledException) { }
+        }
     }
 
-    public void PlayUrl(TrackItem track, string url, bool isLocalFile = false, int fadeInMs = 0, Func<bool>? isValid = null)
+    public void PlayUrl(TrackItem track, string url, bool isLocalFile = false, int fadeInMs = 0, Func<bool>? isValid = null) =>
+        _ = PlayUrlAsync(track, url, isLocalFile, fadeInMs, isValid);
+
+    public async Task<bool> PlayUrlAsync(TrackItem track, string url, bool isLocalFile = false, int fadeInMs = 0,
+        Func<bool>? isValid = null, CancellationToken cancellationToken = default)
     {
+        _dispatcher.VerifyAccess();
+        cancellationToken.ThrowIfCancellationRequested();
         CancelFadeOut();
         _pendingSeekTarget = null;
         _prefetchTriggeredForTrackId = 0;
@@ -267,29 +312,50 @@ public class AudioPlayerService : IDisposable
             track.IsPlaying = true;
         }
 
-        _playCts?.Cancel();
-        _playCts?.Dispose();
-        _playCts = new CancellationTokenSource();
-        var ct = _playCts.Token;
-
+        var (generation, ct) = BeginPlayRequest(track, true, cancellationToken);
         _engine.Volume = fadeInMs > 0 ? 0.0 : _targetVolume;
-        IsPlaying = true;
-        _timer.Start();
-
+        IsPlaying = false;
+        _timer.Stop();
         PositionUpdated?.Invoke(TimeSpan.Zero, TimeSpan.FromMilliseconds(track.DurationMs));
         TrackChanged?.Invoke(track);
-        PlayStateChanged?.Invoke(true);
+        PlayStateChanged?.Invoke(false);
+        return await AttachAsync(track, url, isLocalFile, null, fadeInMs, isValid, generation, ct);
+    }
 
-        _ = Task.Run(async () =>
+    private (long Generation, CancellationToken Token) BeginPlayRequest(TrackItem track, bool startPlaying, CancellationToken cancellationToken)
+    {
+        // PrepareAsync 的修订重试使用同一外部 token；保留该逻辑请求中最新的暂停/恢复意图。
+        var identity = (track.Source, track.Id);
+        bool retry = cancellationToken.CanBeCanceled && cancellationToken == _logicalRequestToken && _logicalRequestTrack == identity;
+        if (!retry) _playWhenReady = startPlaying;
+        _logicalRequestToken = cancellationToken;
+        _logicalRequestTrack = identity;
+        _playCts?.Cancel();
+        _playCts?.Dispose();
+        _playCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _pendingGeneration = ++_playbackGeneration;
+        return (_pendingGeneration, _playCts.Token);
+    }
+
+    private async Task<bool> AttachAsync(TrackItem track, string url, bool isLocalFile, TimeSpan? position, int fadeInMs,
+        Func<bool>? isValid, long generation, CancellationToken ct)
+    {
+        bool Valid() => generation == Interlocked.Read(ref _playbackGeneration) && isValid?.Invoke() != false;
+        bool ok;
+        try
         {
-            try
-            {
-                bool ok = await _engine.PlayAsync(track, url, isLocalFile, startPosition: null, startPlaying: true, ct, isValid).ConfigureAwait(false);
-                if (ok && fadeInMs > 0 && !ct.IsCancellationRequested)
-                    _ = _dispatcher.BeginInvoke(() => FadeInFromSilence(fadeInMs));
-            }
-            catch { }
-        }, ct);
+            // 直接在 Dispatcher 上启动，令引擎登记初始意图；等待原生开流后仍回到 UI 消费结果。
+            ok = await _engine.PlayAsync(track, url, isLocalFile, position, _playWhenReady, ct, Valid, generation);
+        }
+        catch (OperationCanceledException) { ok = false; }
+        if (generation != _playbackGeneration) return false;
+
+        _pendingGeneration = 0;
+        IsPlaying = _engine.HasLoadedTrack(track) && _engine.IsPlaying;
+        if (IsPlaying) _timer.Start(); else _timer.Stop();
+        PlayStateChanged?.Invoke(IsPlaying);
+        if (ok && fadeInMs > 0 && _playWhenReady) FadeInFromSilence(fadeInMs);
+        return ok;
     }
 
     public void PauseForSwitch() => StopImmediatelyForSwitch();
@@ -321,9 +387,26 @@ public class AudioPlayerService : IDisposable
         if (CurrentTrack == null)
             return;
 
+        if (_pendingGeneration != 0)
+        {
+            CancelFadeOut();
+            _playWhenReady = !_playWhenReady;
+            if (_playWhenReady)
+            {
+                _engine.Volume = _targetVolume;
+                _engine.Resume();
+            }
+            else _engine.Pause();
+            IsPlaying = _playWhenReady && _engine.HasLoadedTrack(CurrentTrack);
+            if (IsPlaying) _timer.Start(); else _timer.Stop();
+            PlayStateChanged?.Invoke(IsPlaying);
+            return;
+        }
+
         if (IsFadingOut)
         {
             CancelFadeOut();
+            _playWhenReady = true;
             IsPlaying = true;
             _engine.Resume();
             _timer.Start();
@@ -334,6 +417,8 @@ public class AudioPlayerService : IDisposable
 
         if (IsPlaying)
         {
+            _playWhenReady = false;
+            _engine.SetPlaybackIntent(false);
             IsPlaying = false;
             _timer.Stop();
             PlayStateChanged?.Invoke(false);
@@ -354,6 +439,7 @@ public class AudioPlayerService : IDisposable
             CancelFadeOut();
             _engine.Volume = 0.0;
             _engine.Resume();
+            _playWhenReady = true;
             IsPlaying = true;
             _timer.Start();
             PlayStateChanged?.Invoke(true);
@@ -483,8 +569,6 @@ public class AudioPlayerService : IDisposable
             PlayMode.SingleLoop => PlayMode.Shuffle,
             _ => PlayMode.Sequential
         };
-        _engine.ClearPreload();
-        _prefetchTriggeredForTrackId = 0;
         return Mode;
     }
 
@@ -503,30 +587,29 @@ public class AudioPlayerService : IDisposable
         if (_engine.ClearInvalidPreload() || invalidPending) _prefetchTriggeredForTrackId = 0;
     }
 
-    public void SwitchQualityKeepingPosition(TrackItem track, string url, TimeSpan position, bool wasPlaying, bool isLocalFile = false, Func<bool>? isValid = null)
-    {
-        CancelFadeOut();
-        _playCts?.Cancel();
-        _playCts?.Dispose();
-        _playCts = new CancellationTokenSource();
-        var ct = _playCts.Token;
+    public void SwitchQualityKeepingPosition(TrackItem track, string url, TimeSpan position, bool wasPlaying, bool isLocalFile = false, Func<bool>? isValid = null) =>
+        _ = SwitchQualityKeepingPositionAsync(track, url, position, wasPlaying, isLocalFile, isValid);
 
+    public async Task<bool> SwitchQualityKeepingPositionAsync(TrackItem track, string url, TimeSpan position, bool wasPlaying,
+        bool isLocalFile = false, Func<bool>? isValid = null, CancellationToken cancellationToken = default)
+    {
+        _dispatcher.VerifyAccess();
+        cancellationToken.ThrowIfCancellationRequested();
+        CancelFadeOut();
+        var (generation, ct) = BeginPlayRequest(track, wasPlaying, cancellationToken);
         _engine.ClearInvalidPreload();
         _prefetchTriggeredForTrackId = 0;
-        _engine.Volume = wasPlaying ? _targetVolume : 0.0;
-        IsPlaying = wasPlaying;
-        if (wasPlaying) _timer.Start(); else _timer.Stop();
-        PlayStateChanged?.Invoke(wasPlaying);
-
-        _ = Task.Run(async () =>
-        {
-            try { await _engine.PlayAsync(track, url, isLocalFile, position, wasPlaying, ct, isValid).ConfigureAwait(false); }
-            catch { }
-        }, ct);
+        _engine.Volume = _targetVolume;
+        return await AttachAsync(track, url, isLocalFile, position, 0, isValid, generation, ct);
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        ++_playbackGeneration;
+        _pendingGeneration = 0;
+        IsPlaying = false;
         CancelFadeOut();
         _playCts?.Cancel();
         _playCts?.Dispose();

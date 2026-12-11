@@ -80,36 +80,62 @@ public partial class MainWindow
         _qualityChangeCts = cts;
         var ct = cts.Token;
         int revision = _qualityRevision;
-        var key = CapturePlaybackKey(track);
-        bool IsCurrent() => !ct.IsCancellationRequested && revision == _qualityRevision &&
-            ReferenceEquals(_player.CurrentTrack, track) && GetPreferredQuality(source) == quality && IsPlaybackCurrent(key);
+        bool IsCurrentRequest() => !ct.IsCancellationRequested && revision == _qualityRevision &&
+            ReferenceEquals(_player.CurrentTrack, track) && GetPreferredQuality(source) == quality;
         string target = quality.ToDisplayName(source);
         try
         {
             bool local = _player.NetworkStreamingUnsupported;
-            var resolved = await ResolvePlayUrlAsync(track, key, ct);
-            key = resolved.Key;
-            if (!IsCurrent()) return;
+            bool openFailed = false;
+            var resolved = await PlaybackPreparation.PrepareAsync(() =>
+                {
+                    if (!IsCurrentRequest()) throw new OperationCanceledException(ct);
+                    return CapturePlaybackKey(track);
+                },
+                (key, token) =>
+                {
+                    openFailed = false;
+                    return ResolvePlayUrlAsync(track, key, token);
+                },
+                async (value, token) =>
+                {
+                    if (local) value = await PrepareBufferedPlaybackAsync(track, value, token);
+                    token.ThrowIfCancellationRequested();
+                    if (!IsCurrentRequest()) throw new OperationCanceledException(token);
+                    if (!IsPlaybackCurrent(value.Key)) return value;
+                    if (string.IsNullOrEmpty(value.Url) || (local && !File.Exists(value.Url)))
+                        return value with { Url = null, Error = $"音质缓冲失败，已保存目标「{target}」，继续当前播放" };
+                    // 每次提交读取进度；同一请求的原生重试保留最新播放/暂停意图。
+                    bool started = await _player.SwitchQualityKeepingPositionAsync(track, value.Url,
+                        _player.Position, _player.IsPlaying, local,
+                        isValid: () => IsPlaybackCurrent(value.Key), cancellationToken: token);
+                    token.ThrowIfCancellationRequested();
+                    if (!started && IsPlaybackCurrent(value.Key) && !local)
+                    {
+                        value = await PrepareBufferedPlaybackAsync(track, value, token);
+                        token.ThrowIfCancellationRequested();
+                        if (!IsCurrentRequest()) throw new OperationCanceledException(token);
+                        if (!IsPlaybackCurrent(value.Key)) return value;
+                        if (string.IsNullOrEmpty(value.Url) || !File.Exists(value.Url))
+                            return value with { Url = null, Error = $"音质缓冲失败，已保存目标「{target}」，继续当前播放" };
+                        started = await _player.SwitchQualityKeepingPositionAsync(track, value.Url,
+                            _player.Position, _player.IsPlaying, isLocalFile: true,
+                            isValid: () => IsPlaybackCurrent(value.Key), cancellationToken: token);
+                        token.ThrowIfCancellationRequested();
+                        if (started) _bufferedAudio[value.Key] = new(value.Url, value.ActualQuality);
+                    }
+                    openFailed = !started;
+                    return started ? value : value with { Url = null };
+                }, IsPlaybackCurrent, ct);
+            if (!IsCurrentRequest()) return;
             if (string.IsNullOrEmpty(resolved.Url))
             {
-                ShowToast(resolved.Error ?? $"《{track.Name}》暂无可播音质，已保存目标「{target}」，继续当前播放");
-                return;
-            }
-            if (local) resolved = await PrepareBufferedPlaybackAsync(track, resolved, ct);
-            key = resolved.Key;
-            if (!IsCurrent()) return;
-            if (string.IsNullOrEmpty(resolved.Url) || (local && !File.Exists(resolved.Url)))
-            {
-                ShowToast($"音质缓冲失败，已保存目标「{target}」，继续当前播放");
+                if (!openFailed)
+                    ShowToast(resolved.Error ?? $"《{track.Name}》暂无可播音质，已保存目标「{target}」，继续当前播放");
                 return;
             }
             var actual = resolved.ActualQuality;
-            if (local) _bufferedAudio[key] = new(resolved.Url, actual);
-            // 在真正换源时读取进度，保留取链期间的正常播放与暂停操作。
-            var position = _player.Position;
-            bool playing = _player.IsPlaying;
-            _player.SwitchQualityKeepingPosition(track, resolved.Url, position, playing, local,
-                isValid: () => IsPlaybackCurrent(key));
+            if (local) _bufferedAudio[resolved.Key] = new(resolved.Url, actual);
             _actualQualityTrackId = track.Id;
             _actualQualitySource = track.Source;
             _actualTrackQuality = actual;
@@ -120,10 +146,10 @@ public partial class MainWindow
                 : $"音质已应用 · 目标：{target} · 实际：{result}");
             _ = PrefetchNextTrackUrlAsync();
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (IsCurrent()) ShowToast($"切换音质失败：{ex.Message}；目标「{target}」已保存，继续当前播放");
+            if (IsCurrentRequest()) ShowToast($"切换音质失败：{ex.Message}；目标「{target}」已保存，继续当前播放");
         }
         finally
         {

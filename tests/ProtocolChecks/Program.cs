@@ -223,6 +223,246 @@ internal static class Program
                 await client.CreateQrKeyAsync();
                 Check((await client.CheckQrStatusAsync(old)).Code == 800 && handler.Calls == 2, "old QR still polls");
             });
+            await Run("active ticket rotations preserve waiting confirmed and completed QR candidates", async () =>
+            {
+                foreach (var ticket in new[] { "MUSIC_A", "MUSIC_U" })
+                foreach (var compact in new[] { false, true })
+                {
+                    int polls = 0, profiles = 0, rotations = 0, songs = 0;
+                    var handler = new Fake((request, body, ct) =>
+                    {
+                        var route = request.RequestUri!.AbsolutePath;
+                        if (route.EndsWith("unikey"))
+                            return Task.FromResult(Json(new { code = 200, unikey = "candidate", cookie = "MUSIC_U=candidate-ticket" }));
+                        if (route.EndsWith("client/login"))
+                        {
+                            Check(Header(request, "Cookie").Contains("MUSIC_U=candidate-ticket") &&
+                                !Header(request, "Cookie").Contains("active-rotation"), "active rotation polluted QR cookies");
+                            return Task.FromResult(Json(new { code = ++polls == 1 ? 801 : 803 }));
+                        }
+                        if (route.Contains("account/get"))
+                            return Task.FromResult(++profiles == 1 ? Json(new { code = 200 }) :
+                                Json(new { code = 200, profile = new { userId = 42L } }));
+                        if (route.Contains("player/url"))
+                        {
+                            songs++;
+                            return Task.FromResult(Json(Song()));
+                        }
+                        var cookie = ticket + "=active-rotation" + ++rotations;
+                        var response = compact ? Json(new { code = 200, cookie }) : Json(new { code = 200 });
+                        if (!compact) response.Headers.TryAddWithoutValidation("Set-Cookie", cookie + "; Path=/");
+                        return Task.FromResult(response);
+                    });
+                    using var client = Client(handler);
+                    var notified = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    client.SessionChanged += revision => notified.TrySetResult(revision);
+                    var key = (await client.CreateQrKeyAsync())!;
+                    await client.GetSongUrlAsync(101, AudioQuality.ExHigh);
+                    await client.GetUserPlaylistsAsync(1);
+                    Check(client.SessionRevision == 1 && await notified.Task.WaitAsync(TimeSpan.FromSeconds(3)) == 1,
+                        "ticket rotation lost playback revision/notification");
+                    Check((await client.CheckQrStatusAsync(key)).Code == 801 && polls == 1,
+                        "background ticket rotation prevented a waiting QR poll");
+                    await client.GetSongUrlAsync(101, AudioQuality.ExHigh);
+                    Check(songs == 2, "ticket rotation retained the playback URL cache");
+                    Check((await client.CheckQrStatusAsync(key)).Code == 802 && polls == 2 && profiles == 1,
+                        "unverified QR profile was adopted");
+                    await client.GetUserPlaylistsAsync(1);
+                    Check(client.SessionRevision == 2 && (await client.CheckQrStatusAsync(key)).Code == 803 &&
+                        client.CurrentUser.UserId == 42 && polls == 2 && profiles == 2 && client.SessionRevision == 3,
+                        "rotation discarded a confirmed candidate or re-polled its consumed key");
+                    await client.GetUserPlaylistsAsync(1);
+                    Check(client.SessionRevision == 4 && (await client.CheckQrStatusAsync(key)).Code == 803 &&
+                        polls == 2 && profiles == 2, "rotation discarded a completed QR candidate");
+                }
+            });
+            await Run("ticket deletion expires only completed QR candidates without a remaining active ticket", async () =>
+            {
+                foreach (var ticket in new[] { "MUSIC_A", "MUSIC_U" })
+                foreach (var compact in new[] { false, true })
+                foreach (var stage in new[] { "completed", "waiting", "confirmed", "retained-ticket" })
+                {
+                    int polls = 0, profiles = 0, activeCalls = 0;
+                    var handler = new Fake((request, body, ct) =>
+                    {
+                        var route = request.RequestUri!.AbsolutePath;
+                        if (route.EndsWith("unikey"))
+                        {
+                            var otherTicket = ticket == "MUSIC_A" ? "MUSIC_U" : "MUSIC_A";
+                            var cookie = ticket + "=candidate-ticket" +
+                                (stage == "retained-ticket" ? "; " + otherTicket + "=retained-ticket" : "");
+                            return Task.FromResult(Json(new { code = 200, unikey = "candidate", cookie }));
+                        }
+                        if (route.EndsWith("client/login"))
+                            return Task.FromResult(Json(new { code = ++polls == 1 && stage == "waiting" ? 801 : 803 }));
+                        if (route.Contains("account/get"))
+                        {
+                            Check(Header(request, "Cookie").Contains(ticket + "=candidate-ticket"), "active deletion mutated isolated QR cookies");
+                            return Task.FromResult(++profiles == 1 && stage == "confirmed" ? Json(new { code = 200 }) :
+                                Json(new { code = 200, profile = new { userId = 42L } }));
+                        }
+                        if (++activeCalls == 1)
+                            return Task.FromResult(Json(new { code = 200, cookie = ticket + "=active-ticket" }));
+                        if (activeCalls == 2)
+                        {
+                            var response = compact ? Json(new { code = 200, cookie = ticket + "=" }) : Json(new { code = 200 });
+                            if (!compact) response.Headers.TryAddWithoutValidation("Set-Cookie", ticket + "=; Max-Age=0; Path=/");
+                            return Task.FromResult(response);
+                        }
+                        Check(!Header(request, "Cookie").Contains(ticket + "=active-ticket") &&
+                            !Header(request, "Cookie").Contains(ticket + "=candidate-ticket"), "deleted active ticket survived the response");
+                        return Task.FromResult(Json(new { code = 200 }));
+                    });
+                    using var client = Client(handler);
+                    await client.GetUserPlaylistsAsync(1);
+                    var key = (await client.CreateQrKeyAsync())!;
+                    var initial = await client.CheckQrStatusAsync(key);
+                    Check(initial.Code == (stage == "waiting" ? 801 : stage == "confirmed" ? 802 : 803), "wrong initial QR state");
+                    var revision = client.SessionRevision;
+                    await client.GetUserPlaylistsAsync(1);
+                    Check(client.SessionRevision == revision + 1, "ticket deletion lost playback invalidation");
+                    await client.GetUserPlaylistsAsync(1);
+                    var status = await client.CheckQrStatusAsync(key);
+                    Check(status.Code == (stage == "completed" ? 800 : 803),
+                        $"{ticket} deletion via {(compact ? "JSON" : "header")} left {stage} QR status={status.Code}");
+                    Check(polls == (stage == "waiting" ? 2 : 1) && profiles == (stage == "confirmed" ? 2 : 1),
+                        "ticket deletion changed QR poll/profile reuse");
+                    if (stage is "waiting" or "confirmed")
+                        Check(client.CurrentUser.UserId == 42 && client.SessionRevision == revision + 2,
+                            "isolated candidate was not adopted after active ticket deletion");
+                }
+            });
+            await Run("ticket rotation during QR creation polling and profile verification preserves adoption", async () =>
+            {
+                foreach (var stage in new[] { "create", "poll", "profile" })
+                foreach (var ticket in new[] { "MUSIC_A", "MUSIC_U" })
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int polls = 0, profiles = 0;
+                    var handler = new Fake(async (request, body, ct) =>
+                    {
+                        var route = request.RequestUri!.AbsolutePath;
+                        var blocked = stage switch
+                        {
+                            "create" => route.EndsWith("unikey"),
+                            "poll" => route.EndsWith("client/login"),
+                            _ => route.Contains("account/get")
+                        };
+                        if (blocked) { entered.TrySetResult(); await release.Task.WaitAsync(ct); }
+                        if (route.EndsWith("unikey"))
+                            return Json(new { code = 200, unikey = "candidate", cookie = "MUSIC_U=candidate-ticket" });
+                        if (route.EndsWith("client/login")) { polls++; return Json(new { code = 803 }); }
+                        if (route.Contains("account/get")) { profiles++; return Json(new { code = 200, profile = new { userId = 42L } }); }
+                        var response = Json(new { code = 200 });
+                        response.Headers.TryAddWithoutValidation("Set-Cookie", ticket + "=background-rotation; Path=/");
+                        return response;
+                    });
+                    using var client = Client(handler);
+                    var creating = client.CreateQrKeyAsync();
+                    string? key = stage == "create" ? null : await creating;
+                    var pending = key == null ? null : client.CheckQrStatusAsync(key);
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    await client.GetUserPlaylistsAsync(1);
+                    Check(client.SessionRevision == 1, "background rotation did not invalidate playback");
+                    release.SetResult();
+                    if (stage == "create")
+                    {
+                        key = await creating;
+                        Check(key == "candidate", "rotation discarded the in-flight QR key");
+                        pending = client.CheckQrStatusAsync(key!);
+                    }
+                    Check((await pending!).Code == 803 && client.CurrentUser.UserId == 42 &&
+                        client.SessionRevision == 2 && polls == 1 && profiles == 1,
+                        "rotation discarded QR adoption during " + stage);
+                }
+            });
+            await Run("logout and new keys invalidate in-flight QR creation and polling", async () =>
+            {
+                foreach (var stage in new[] { "create", "poll" })
+                foreach (var newKey in new[] { false, true })
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int keys = 0, polls = 0, profiles = 0;
+                    var handler = new Fake(async (request, body, ct) =>
+                    {
+                        var route = request.RequestUri!.AbsolutePath;
+                        if (route.EndsWith("unikey"))
+                        {
+                            var index = ++keys;
+                            if (stage == "create" && index == 1) { entered.SetResult(); await release.Task.WaitAsync(ct); }
+                            return Json(new { code = 200, unikey = "key" + index, cookie = "MUSIC_U=candidate" + index });
+                        }
+                        if (route.EndsWith("client/login"))
+                        {
+                            if (++polls == 1 && stage == "poll")
+                            {
+                                entered.SetResult(); await release.Task.WaitAsync(ct);
+                                return Json(new { code = 803 });
+                            }
+                            return Json(new { code = 801 });
+                        }
+                        profiles++;
+                        return Json(new { code = 200, profile = new { userId = 42L } });
+                    });
+                    using var client = Client(handler);
+                    var creating = client.CreateQrKeyAsync();
+                    var key = stage == "create" ? "key1" : (await creating)!;
+                    var pending = stage == "poll" ? client.CheckQrStatusAsync(key) : null;
+                    await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    Task<string?>? replacement = null;
+                    if (newKey) replacement = client.CreateQrKeyAsync(); else client.Logout();
+                    release.SetResult();
+                    if (stage == "create") Check(await creating == null, "stale QR creation published its key");
+                    else Check((await pending!).Code == 800, "stale QR polling proceeded to adoption");
+                    Check((await client.CheckQrStatusAsync(key)).Code == 800 && !client.CurrentUser.IsLoggedIn && profiles == 0,
+                        "old QR survived an identity change");
+                    if (replacement != null)
+                    {
+                        var fresh = await replacement;
+                        Check(fresh == "key2" && (await client.CheckQrStatusAsync(fresh!)).Code == 801,
+                            "old candidate cleanup discarded the replacement QR");
+                    }
+                }
+            });
+            await Run("account replacement invalidates waiting and in-flight QR candidates", async () =>
+            {
+                foreach (var pendingProfile in new[] { false, true })
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int polls = 0;
+                    var handler = new Fake(async (request, body, ct) =>
+                    {
+                        var route = request.RequestUri!.AbsolutePath;
+                        if (route.EndsWith("unikey"))
+                            return Json(new { code = 200, unikey = "candidate", cookie = "MUSIC_U=candidate-ticket" });
+                        if (route.EndsWith("client/login")) { polls++; return Json(new { code = 803 }); }
+                        if (route.Contains("account/get"))
+                        {
+                            if (Header(request, "Cookie").Contains("candidate-ticket"))
+                            {
+                                entered.SetResult(); await release.Task.WaitAsync(ct);
+                                return Json(new { code = 200, profile = new { userId = 42L } });
+                            }
+                            return Json(new { code = 200, profile = new { userId = 99L } });
+                        }
+                        var response = Json(new { code = 200 });
+                        response.Headers.TryAddWithoutValidation("Set-Cookie", "MUSIC_U=active-ticket; Path=/");
+                        return response;
+                    });
+                    using var client = Client(handler);
+                    await client.GetUserPlaylistsAsync(1);
+                    var key = (await client.CreateQrKeyAsync())!;
+                    var pending = pendingProfile ? client.CheckQrStatusAsync(key) : null;
+                    if (pendingProfile) await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    Check((await client.RefreshUserProfileAsync()).UserId == 99, "replacement account did not load");
+                    release.SetResult();
+                    Check((await (pending ?? client.CheckQrStatusAsync(key))).Code == 800 && client.CurrentUser.UserId == 99 &&
+                        client.SessionRevision == 2 && polls == (pendingProfile ? 1 : 0), "old QR overwrote the replacement account");
+                }
+            });
             await Run("HTTP and service 5xx use bounded alternate endpoints", async () =>
             {
                 foreach (var code in new[] { 500, 502, 503, 504 })

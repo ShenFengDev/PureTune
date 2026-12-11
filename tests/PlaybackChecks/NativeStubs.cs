@@ -17,6 +17,8 @@ namespace ManagedBass
         private static int _handle = 100;
         public static Action<int>? Creating;
         public static Action<int>? Seeking;
+        public static bool FailCreate;
+        public static readonly ConcurrentDictionary<int, BassFlags> Flags = new();
         public static readonly ConcurrentDictionary<int, bool> Freed = new();
         public static readonly ConcurrentDictionary<int, bool> Attached = new();
         public static Errors LastError => Errors.OK;
@@ -32,6 +34,7 @@ namespace ManagedBass
         public static int CreateStream(string url, long offset, BassFlags flags, object? callback, IntPtr user) => Create();
         private static int Create()
         {
+            if (FailCreate) return 0;
             int handle = Interlocked.Increment(ref _handle);
             Creating?.Invoke(handle);
             return handle;
@@ -57,12 +60,16 @@ namespace ManagedBass.Mix
         public static bool MixerAddChannel(int mixer, int handle, ManagedBass.BassFlags flags)
         {
             ManagedBass.Bass.Attached[handle] = true;
+            ManagedBass.Bass.Flags[handle] = flags;
             return true;
         }
         public static bool MixerRemoveChannel(int handle) => true;
         public static int ChannelSetSync(int handle, ManagedBass.SyncFlags flags, long value, ManagedBass.SyncProcedure callback, IntPtr user) => 1;
         public static long ChannelGetPosition(int handle, ManagedBass.PositionFlags flags) => 0;
-        public static ManagedBass.BassFlags ChannelFlags(int handle, ManagedBass.BassFlags flags, ManagedBass.BassFlags mask) => flags;
+        public static ManagedBass.BassFlags ChannelFlags(int handle, ManagedBass.BassFlags flags, ManagedBass.BassFlags mask)
+        {
+            return ManagedBass.Bass.Flags.AddOrUpdate(handle, flags, (_, old) => (old & ~mask) | flags);
+        }
         public static bool ChannelSetPosition(int handle, long value, ManagedBass.PositionFlags flags) => true;
     }
 }

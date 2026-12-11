@@ -28,6 +28,9 @@ public class NeteaseApiClient : IDisposable
     internal Action<string, JsonElement>? RequestPayloadObserver { get; set; }
     private readonly string? _sessionFilePath;
     private long _sessionRevision;
+    // QR identity changes are independent of active MUSIC_A/MUSIC_U ticket rotations.
+    // Read and update this generation only under _sessionLock.
+    private long _identityGeneration;
     private QrCandidate? _qrCandidate;
     private readonly Dictionary<string, (string Url, string? Level, long Size, DateTime ExpiresAt)> _urlCache = new();
     private readonly object _urlCacheLock = new();
@@ -38,7 +41,7 @@ public class NeteaseApiClient : IDisposable
         public string? Key { get; set; }
         public bool Confirmed { get; set; }
         public bool Completed { get; set; }
-        public long SessionRevision { get; set; }
+        public long IdentityGeneration { get; set; }
     }
 
     private sealed class ServiceException(int code) : HttpRequestException($"NetEase service code {code}.", null,
@@ -165,6 +168,7 @@ public class NeteaseApiClient : IDisposable
     {
         lock (_sessionLock)
         {
+            _identityGeneration++;
             _qrCandidate = null;
             _cookies = new CookieContainer();
             ApplyPcIdentity(_cookies);
@@ -317,7 +321,17 @@ public class NeteaseApiClient : IDisposable
     private void InvalidateRotatedSession(CookieContainer cookies, string previous)
     {
         if (ReferenceEquals(cookies, _cookies) && previous != CookieValue(cookies, "MUSIC_U") + "|" + CookieValue(cookies, "MUSIC_A"))
+        {
+            // An adopted candidate shares active cookies and no longer proves a login after its
+            // last ticket is removed. Pending candidates own isolated cookies and remain usable.
+            if (_qrCandidate is { Completed: true } candidate && ReferenceEquals(candidate.Cookies, cookies) &&
+                CookieValue(cookies, "MUSIC_U").Length == 0 && CookieValue(cookies, "MUSIC_A").Length == 0)
+            {
+                _identityGeneration++;
+                _qrCandidate = null;
+            }
             ClearUrlCache();
+        }
     }
 
     private static long ReadLong(JsonElement value, string property)
@@ -349,7 +363,7 @@ public class NeteaseApiClient : IDisposable
         lock (_sessionLock)
         {
             // Invalidate the old key immediately, including a profile fetch currently holding the gate.
-            candidate = new QrCandidate { SessionRevision = _sessionRevision };
+            candidate = new QrCandidate { IdentityGeneration = ++_identityGeneration };
             ApplyPcIdentity(candidate.Cookies);
             _qrCandidate = candidate;
         }
@@ -359,7 +373,7 @@ public class NeteaseApiClient : IDisposable
             await _qrGate.WaitAsync(ct);
             enteredGate = true;
             lock (_sessionLock)
-                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision) return null;
+                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.IdentityGeneration != _identityGeneration) return null;
             using var document = await SendFormAsync(BaseUrl + "/api/login/qrcode/unikey",
                 new Dictionary<string, string> { ["type"] = "3" }, UserAgent, candidate.Cookies, ct);
             var root = document.RootElement;
@@ -368,7 +382,7 @@ public class NeteaseApiClient : IDisposable
             lock (_sessionLock)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision) return null;
+                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.IdentityGeneration != _identityGeneration) return null;
                 candidate.Key = key;
             }
             return key;
@@ -397,7 +411,7 @@ public class NeteaseApiClient : IDisposable
         {
             lock (_sessionLock)
             {
-                if (_qrCandidate is not { } active || active.Key != unikey || active.SessionRevision != _sessionRevision)
+                if (_qrCandidate is not { } active || active.Key != unikey || active.IdentityGeneration != _identityGeneration)
                     return (800, "二维码已失效，请刷新。");
                 candidate = active;
                 if (candidate.Completed) return (803, "登录成功。");
@@ -412,7 +426,7 @@ public class NeteaseApiClient : IDisposable
                 var message = root.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
                 lock (_sessionLock)
                 {
-                    if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision)
+                    if (!ReferenceEquals(candidate, _qrCandidate) || candidate.IdentityGeneration != _identityGeneration)
                         return (800, "二维码已失效，请刷新。");
                     if (code == 800) _qrCandidate = null;
                     if (code != 803) return (code, message);
@@ -423,7 +437,7 @@ public class NeteaseApiClient : IDisposable
             lock (_sessionLock)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision)
+                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.IdentityGeneration != _identityGeneration)
                     return (800, "二维码已失效，请刷新。");
                 if (!user.IsLoggedIn || (CookieValue(candidate.Cookies, "MUSIC_U").Length == 0 &&
                     CookieValue(candidate.Cookies, "MUSIC_A").Length == 0))
@@ -432,7 +446,7 @@ public class NeteaseApiClient : IDisposable
                 _cookies = candidate.Cookies;
                 CurrentUser = user;
                 ClearUrlCache();
-                candidate.SessionRevision = _sessionRevision;
+                candidate.IdentityGeneration = ++_identityGeneration;
                 candidate.Completed = true;
                 SaveSession();
             }
@@ -502,7 +516,12 @@ public class NeteaseApiClient : IDisposable
                     user = new UserProfile();
                 var accountChanged = CurrentUser.UserId != user.UserId;
                 CurrentUser = user;
-                if (accountChanged) ClearUrlCache();
+                if (accountChanged)
+                {
+                    _identityGeneration++;
+                    _qrCandidate = null;
+                    ClearUrlCache();
+                }
             }
             if (!user.IsLoggedIn)
             {

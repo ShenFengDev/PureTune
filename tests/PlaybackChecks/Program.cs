@@ -19,7 +19,15 @@ internal static class Program
         .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(engine)!;
     private static TrackItem Track(long id, MusicSource source = MusicSource.Netease) => new() { Id = id, Source = source, Name = "fixture", DurationMs = 100000 };
 
-    public static async Task Main()
+    [STAThread]
+    public static void Main()
+    {
+        RunEngineChecks().GetAwaiter().GetResult();
+        ServiceChecks.Run(Check);
+        Console.WriteLine($"PlaybackChecks passed: {_checks}");
+    }
+
+    private static async Task RunEngineChecks()
     {
         await PreparationRetries();
         KeysAndRevisions();
@@ -27,7 +35,6 @@ internal static class Program
         await NormalCommitRace(dispose: true);
         await HotCommitCancellation();
         await NativePreloadIdentityAndSession();
-        Console.WriteLine($"PlaybackChecks passed: {_checks}");
     }
 
     private static async Task PreparationRetries()

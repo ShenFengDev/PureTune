@@ -6,12 +6,15 @@
 dotnet build CloudLitePlayer/CloudLitePlayer.csproj -c Release
 dotnet run --project tests/ProtocolChecks/ProtocolChecks.csproj -c Release
 dotnet run --project tests/PlaybackChecks/PlaybackChecks.csproj -c Release
+dotnet run --project tests/UiChecks/UiChecks.csproj -c Release
 dotnet run --project tests/TaskbarChecks/TaskbarChecks.csproj -c Release
 ```
 
-`ProtocolChecks` 使用内存 HTTP 处理器及注入的 DNS、连接工厂，覆盖七档网易云音质、EAPI 加密载荷和 PC 身份、经典接口实际发送的码率顺序、服务端降档、试听与限流、5xx 有限回退、超时与主动取消、二维码候选会话隔离及登录票据、资料刷新与会话轮换，以及音频域名、地址、连接与逐跳重定向校验。检查不访问真实音乐服务或账号。
+`ProtocolChecks` 使用内存 HTTP 处理器及注入的 DNS、连接工厂，覆盖七档网易云音质、EAPI 加密载荷和 PC 身份、经典接口实际发送的码率顺序、服务端降档、试听与限流、5xx 有限回退、超时与主动取消、二维码候选会话隔离及登录票据、资料刷新与会话轮换，以及音频域名、地址、连接与逐跳重定向校验。二维码检查还覆盖后台票据轮换与建码、轮询、资料提交交错，并确认退出登录或新建二维码仍使旧候选失效。检查不访问真实音乐服务或账号。
 
-`PlaybackChecks` 复用生产代码中的播放准备流程、缓存键和 BASS 引擎，并以可控的 BASS 替身制造并发屏障。覆盖首播下载期间切换音质、按来源隔离同编号歌曲、会话与偏好变更后的缓存失效，以及等待引擎锁时取消或释放后仍试图提交音频的竞态。这类检查验证状态和并发契约，真实设备的解码与声音表现仍需实机试听。
+`PlaybackChecks` 复用生产代码中的播放准备流程、缓存键、播放器服务和 BASS 引擎，仅替换 BASS 原生边界，并以屏障控制并发与 Dispatcher 事件。覆盖首播下载或原生开流期间的音质/会话变化及重新取链、按来源隔离同编号歌曲、缓存失效、等待引擎锁时取消或释放、过期 EOF 事件、模式/队列变化期间的在途预加载，以及换音质开流时最新暂停/恢复意图。这类检查验证状态和并发契约，真实设备的解码与声音表现仍需实机试听。
+
+`UiChecks` 加载生产 WPF 资源、XAML 控件和真实窗口方法，通过受控窗口夹具检查跨来源同编号歌曲的主标题、迷你标题和播放行高亮，以及同一身份的重复通知。它跳过应用启动、主窗口业务构造、Loaded 和 Closing，不创建 API、图片缓存或访问用户状态文件。
 
 `TaskbarChecks` 会打开并关闭临时 WPF 窗口，需要已解锁的 Windows 桌面及 DWM。它读取应用真实的播放/暂停图标资源并比较渲染像素，通过真实 HWND 消息观察原生 DWM 调用结果，覆盖封面切换、旧封面回调、三个按钮的回调、可见与最小化状态的缩略图和实时预览、100 次消息提交后的 GDI 句柄释放、重复释放和销毁后消息。缩略图尺寸按当前机器的 DWM 限制动态探测；实时预览窗口为 600px，以容纳生产服务提交的 400px 位图。统计 GDI 前会等待 WPF 延迟绘图资源完成释放。
 
