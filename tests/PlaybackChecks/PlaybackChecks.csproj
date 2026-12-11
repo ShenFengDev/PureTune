@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../CloudLitePlayer/Models/MusicModels.cs" Link="Production/MusicModels.cs" />
+    <Compile Include="../../CloudLitePlayer/Services/PlaybackPreparation.cs" Link="Production/PlaybackPreparation.cs" />
+    <Compile Include="../../CloudLitePlayer/Services/BassGaplessEngine.cs" Link="Production/BassGaplessEngine.cs" />
+  </ItemGroup>
+</Project>

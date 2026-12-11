@@ -30,6 +30,9 @@ internal sealed class TaskbarPreviewService : IDisposable
     private bool _customPreviewEnabled;
     private bool _disposed;
 
+    // 只观察实际原生提交结果，供链接此服务的 Windows 集成检查验证消息路径。
+    internal event Action<bool, int, int, int>? BitmapSubmitted;
+
     public TaskbarPreviewService(Window window, Action previous, Action playPause, Action next)
     {
         _window = window;
@@ -221,6 +224,7 @@ internal sealed class TaskbarPreviewService : IDisposable
                 ? DwmSetIconicLivePreviewBitmap(hwnd, handle, IntPtr.Zero, 0)
                 : DwmSetIconicThumbnail(hwnd, handle, 0);
             if (result < 0) Trace.WriteLine($"Taskbar preview DWM HRESULT: 0x{result:X8} (live={livePreview})");
+            BitmapSubmitted?.Invoke(livePreview, bitmap.PixelWidth, bitmap.PixelHeight, result);
             return result >= 0;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or COMException)

@@ -34,7 +34,7 @@ public partial class MainWindow
             return;
         }
         string source = track.Source == MusicSource.QQ ? "QQ 音乐" : "网易云音乐";
-        string actual = _actualQualityTrackId == track.Id && _actualTrackQuality is { } quality
+        string actual = _actualQualityTrackId == track.Id && _actualQualitySource == track.Source && _actualTrackQuality is { } quality
             ? quality.ToDisplayName(track.Source) : "待音源确认";
         SettingsQualityStatusText.Text = $"{source} · 目标：{GetPreferredQuality(track.Source).ToDisplayName(track.Source)} · 实际：{actual}";
     }
@@ -61,14 +61,12 @@ public partial class MainWindow
             ++_qualityRevision;
             _qualityChangeCts?.Cancel();
         }
-        ++_prefetchRevision;
-        _prefetchedUrl = null;
-        _audioPrefetchCts?.Cancel();
-        _audioPrefetchId = 0;
-        _bufferedAudio.Clear();
-        _player.InvalidatePreload();
+        _playbackRevisions.Advance(source);
+        InvalidatePlaybackArtifacts(source);
         // 首次起播仍由 PlayTrackAsync 独占提交；它会发现新偏好并重新取链。
         if (_startingTrackCts != null && ReferenceEquals(_startingTrackCts, _playTrackCts)) return;
+        if (_player.PeekNextTrack()?.Source == source)
+            _ = _player.NetworkStreamingUnsupported ? PrefetchNextTrackAudioAsync() : PrefetchNextTrackUrlAsync();
         if (_player.CurrentTrack is TrackItem track && track.Source == source)
             _ = ApplyQualityToCurrentTrackAsync(quality, source);
         else
@@ -82,40 +80,38 @@ public partial class MainWindow
         _qualityChangeCts = cts;
         var ct = cts.Token;
         int revision = _qualityRevision;
+        var key = CapturePlaybackKey(track);
         bool IsCurrent() => !ct.IsCancellationRequested && revision == _qualityRevision &&
-            ReferenceEquals(_player.CurrentTrack, track) && GetPreferredQuality(source) == quality;
+            ReferenceEquals(_player.CurrentTrack, track) && GetPreferredQuality(source) == quality && IsPlaybackCurrent(key);
         string target = quality.ToDisplayName(source);
         try
         {
-            var (url, actual, error) = await ResolvePlayUrlAsync(track, quality, ct);
+            bool local = _player.NetworkStreamingUnsupported;
+            var resolved = await ResolvePlayUrlAsync(track, key, ct);
+            key = resolved.Key;
             if (!IsCurrent()) return;
-            if (string.IsNullOrEmpty(url))
+            if (string.IsNullOrEmpty(resolved.Url))
             {
-                ShowToast(error ?? $"《{track.Name}》暂无可播音质，已保存目标「{target}」，继续当前播放");
+                ShowToast(resolved.Error ?? $"《{track.Name}》暂无可播音质，已保存目标「{target}」，继续当前播放");
                 return;
             }
-
-            string playbackUrl = url;
-            bool local = _player.NetworkStreamingUnsupported;
-            if (local)
+            if (local) resolved = await PrepareBufferedPlaybackAsync(track, resolved, ct);
+            key = resolved.Key;
+            if (!IsCurrent()) return;
+            if (string.IsNullOrEmpty(resolved.Url) || (local && !File.Exists(resolved.Url)))
             {
-                var file = url.Contains("qq.com", StringComparison.OrdinalIgnoreCase)
-                    ? await _qq.DownloadAudioToTempFileAsync(url, track.Id, ct)
-                    : await _api.DownloadAudioToTempFileAsync(url, track.Id, ct);
-                if (!IsCurrent()) return;
-                if (string.IsNullOrEmpty(file) || !File.Exists(file))
-                {
-                    ShowToast($"音质缓冲失败，已保存目标「{target}」，继续当前播放");
-                    return;
-                }
-                playbackUrl = file;
-                _bufferedAudio[track.Id] = file;
+                ShowToast($"音质缓冲失败，已保存目标「{target}」，继续当前播放");
+                return;
             }
+            var actual = resolved.ActualQuality;
+            if (local) _bufferedAudio[key] = new(resolved.Url, actual);
             // 在真正换源时读取进度，保留取链期间的正常播放与暂停操作。
             var position = _player.Position;
             bool playing = _player.IsPlaying;
-            _player.SwitchQualityKeepingPosition(track, playbackUrl, position, playing, local);
+            _player.SwitchQualityKeepingPosition(track, resolved.Url, position, playing, local,
+                isValid: () => IsPlaybackCurrent(key));
             _actualQualityTrackId = track.Id;
+            _actualQualitySource = track.Source;
             _actualTrackQuality = actual;
             UpdateQualityBadgeTexts();
             string result = actual is { } granted ? granted.ToDisplayName(source) : "音源未报告";

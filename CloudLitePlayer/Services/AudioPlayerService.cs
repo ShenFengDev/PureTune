@@ -21,6 +21,7 @@ public class AudioPlayerService : IDisposable
     private CancellationTokenSource? _fadeCts;
     private CancellationTokenSource? _playCts;
     private CancellationTokenSource? _preloadCts;
+    private Func<bool>? _preloadIsValid;
     private double _targetVolume = 0.75;
     private TimeSpan? _pendingSeekTarget;
     private DateTime _seekHoldUntil = DateTime.MinValue;
@@ -89,7 +90,7 @@ public class AudioPlayerService : IDisposable
             {
                 _prefetchTriggeredForTrackId = 0;
                 foreach (var t in _queue) t.IsPlaying = false;
-                var idx = _queue.FindIndex(t => t.Id == nextTrack.Id);
+                var idx = _queue.FindIndex(t => t.Id == nextTrack.Id && t.Source == nextTrack.Source);
                 if (idx >= 0)
                 {
                     _currentIndex = idx;
@@ -173,7 +174,7 @@ public class AudioPlayerService : IDisposable
                 {
                     _prefetchTriggeredForTrackId = CurrentTrack.Id;
                     var next = PeekNextTrack(1);
-                    if (next != null && !_engine.HasPreloaded(next.Id))
+                    if (next != null && !_engine.HasPreloaded(next))
                         RequestNextPrefetch?.Invoke(next);
                 }
             }
@@ -186,7 +187,7 @@ public class AudioPlayerService : IDisposable
     {
         foreach (var t in _queue) t.IsPlaying = false;
         _queue = tracks.ToList();
-        _currentIndex = _queue.FindIndex(t => t.Id == selected.Id);
+        _currentIndex = _queue.FindIndex(t => t.Id == selected.Id && t.Source == selected.Source);
         if (_currentIndex < 0 && _queue.Count > 0)
             _currentIndex = 0;
         _engine.ClearPreload();
@@ -195,10 +196,10 @@ public class AudioPlayerService : IDisposable
 
     public void AppendToQueue(IEnumerable<TrackItem> tracks)
     {
-        var existingIds = _queue.Select(t => t.Id).ToHashSet();
+        var existingIds = _queue.Select(t => (t.Source, t.Id)).ToHashSet();
         foreach (var t in tracks)
         {
-            if (existingIds.Add(t.Id))
+            if (existingIds.Add((t.Source, t.Id)))
                 _queue.Add(t);
         }
     }
@@ -226,34 +227,34 @@ public class AudioPlayerService : IDisposable
         PositionUpdated?.Invoke(TimeSpan.Zero, TimeSpan.Zero);
     }
 
-    public bool HasPreloadedTrack(long trackId) => _engine.HasPreloaded(trackId);
+    public bool HasPreloadedTrack(TrackItem track) => _engine.HasPreloaded(track);
 
-    public void PreloadNextUrl(long trackId, string url, bool isLocalFile = false)
+    public void PreloadNextUrl(TrackItem track, string url, bool isLocalFile = false, Func<bool>? isValid = null)
     {
-        var track = _queue.FirstOrDefault(t => t.Id == trackId);
-        if (track == null || string.IsNullOrEmpty(url))
+        if (string.IsNullOrEmpty(url) || isValid?.Invoke() == false)
             return;
 
         _preloadCts?.Cancel();
         _preloadCts?.Dispose();
         _preloadCts = new CancellationTokenSource();
         var ct = _preloadCts.Token;
+        _preloadIsValid = isValid;
 
         _ = Task.Run(async () =>
         {
-            try { await _engine.PreloadNextAsync(track, url, isLocalFile, ct).ConfigureAwait(false); }
+            try { await _engine.PreloadNextAsync(track, url, isLocalFile, ct, isValid).ConfigureAwait(false); }
             catch { }
         }, ct);
     }
 
-    public void PlayUrl(TrackItem track, string url, bool isLocalFile = false, int fadeInMs = 0)
+    public void PlayUrl(TrackItem track, string url, bool isLocalFile = false, int fadeInMs = 0, Func<bool>? isValid = null)
     {
         CancelFadeOut();
         _pendingSeekTarget = null;
         _prefetchTriggeredForTrackId = 0;
 
         foreach (var t in _queue) t.IsPlaying = false;
-        var idx = _queue.FindIndex(t => t.Id == track.Id);
+        var idx = _queue.FindIndex(t => t.Id == track.Id && t.Source == track.Source);
         if (idx >= 0)
         {
             _currentIndex = idx;
@@ -283,7 +284,7 @@ public class AudioPlayerService : IDisposable
         {
             try
             {
-                bool ok = await _engine.PlayAsync(track, url, isLocalFile, startPosition: null, startPlaying: true, ct).ConfigureAwait(false);
+                bool ok = await _engine.PlayAsync(track, url, isLocalFile, startPosition: null, startPlaying: true, ct, isValid).ConfigureAwait(false);
                 if (ok && fadeInMs > 0 && !ct.IsCancellationRequested)
                     _ = _dispatcher.BeginInvoke(() => FadeInFromSilence(fadeInMs));
             }
@@ -344,7 +345,7 @@ public class AudioPlayerService : IDisposable
         else
         {
             // 启动恢复上次歌曲后尚未实际打开音频流时，点播放按钮直接触发联网起播
-            if (!_engine.HasLoadedTrack(CurrentTrack.Id))
+            if (!_engine.HasLoadedTrack(CurrentTrack))
             {
                 RequestPlayTrack?.Invoke(CurrentTrack);
                 return;
@@ -488,14 +489,21 @@ public class AudioPlayerService : IDisposable
     }
 
     /// <summary>取消旧预加载；手动切歌可保留目标曲目的热切句柄。</summary>
-    public void InvalidatePreload(long? preserveTrackId = null)
+    public void InvalidatePreload(TrackItem? preserveTrack = null)
     {
         _preloadCts?.Cancel();
-        _engine.ClearPreload(preserveTrackId);
+        _engine.ClearPreload(preserveTrack);
         _prefetchTriggeredForTrackId = 0;
     }
 
-    public void SwitchQualityKeepingPosition(TrackItem track, string url, TimeSpan position, bool wasPlaying, bool isLocalFile = false)
+    public void InvalidateStalePreload()
+    {
+        bool invalidPending = _preloadIsValid?.Invoke() == false;
+        if (invalidPending) _preloadCts?.Cancel();
+        if (_engine.ClearInvalidPreload() || invalidPending) _prefetchTriggeredForTrackId = 0;
+    }
+
+    public void SwitchQualityKeepingPosition(TrackItem track, string url, TimeSpan position, bool wasPlaying, bool isLocalFile = false, Func<bool>? isValid = null)
     {
         CancelFadeOut();
         _playCts?.Cancel();
@@ -503,7 +511,7 @@ public class AudioPlayerService : IDisposable
         _playCts = new CancellationTokenSource();
         var ct = _playCts.Token;
 
-        _engine.ClearPreload();
+        _engine.ClearInvalidPreload();
         _prefetchTriggeredForTrackId = 0;
         _engine.Volume = wasPlaying ? _targetVolume : 0.0;
         IsPlaying = wasPlaying;
@@ -512,7 +520,7 @@ public class AudioPlayerService : IDisposable
 
         _ = Task.Run(async () =>
         {
-            try { await _engine.PlayAsync(track, url, isLocalFile, position, wasPlaying, ct).ConfigureAwait(false); }
+            try { await _engine.PlayAsync(track, url, isLocalFile, position, wasPlaying, ct, isValid).ConfigureAwait(false); }
             catch { }
         }, ct);
     }

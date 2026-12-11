@@ -61,7 +61,9 @@ public partial class MainWindow : Window
     private readonly AudioPlayerService _player = new();
     private readonly ImageCacheService _imageCache = new();
     private readonly TaskbarPreviewService _taskbarPreview;
-    private int _prefetchRevision;
+    private readonly PlaybackRevisions _playbackRevisions = new();
+    private int _prefetchRevision; // 仅用于队列/当前曲目切换；音质失效按源记录。
+    private long _observedNeteaseSessionRevision;
     private readonly QQMusicApiClient _qq = new();
     // 当前选中的音源：网易云 / QQ 音乐，两个源不并存，界面同一时间只服务于一个
     private MusicSource _activeSource = MusicSource.Netease;
@@ -246,6 +248,8 @@ public partial class MainWindow : Window
             await TriggerSearchSuggestAsync(kw);
         };
 
+        _observedNeteaseSessionRevision = _api.SessionRevision;
+        _api.SessionChanged += OnNeteaseSessionChanged;
         _player.TrackChanged += OnTrackChanged;
         _player.TrackFinished += OnTrackFinished;
         _player.PlayStateChanged += OnPlayStateChanged;
@@ -3889,53 +3893,90 @@ public partial class MainWindow : Window
     /// url 为空时 error 是给用户看的原因。
     /// </summary>
     // 预取的播放地址：只留一条，命中后立刻作废。切歌时省掉一次网络往返。
-    private (long Id, AudioQuality Quality, string Url, AudioQuality? ActualQuality, DateTime At)? _prefetchedUrl;
+    private PrefetchedPlayback? _prefetchedUrl;
     private long _actualQualityTrackId;
+    private MusicSource _actualQualitySource;
     private AudioQuality? _actualTrackQuality;
 
-    private async Task<(string? Url, AudioQuality? ActualQuality, string? Error)> ResolvePlayUrlAsync(TrackItem track, AudioQuality quality, CancellationToken ct)
+    private PlaybackCacheKey CapturePlaybackKey(TrackItem track) => new(track.Source, track.Id,
+        GetPreferredQuality(track.Source), _playbackRevisions.Get(track.Source),
+        track.Source == MusicSource.Netease ? _api.SessionRevision : -1);
+
+    // 也会在 BASS 锁/原生回调中执行：只读取原子修订号，不进入 Dispatcher 或 API 会话锁。
+    private bool IsPlaybackCurrent(PlaybackCacheKey key) => _playbackRevisions.IsCurrent(key, _api.SessionRevision);
+
+    private void OnNeteaseSessionChanged(long revision)
     {
-        if (_prefetchedUrl is { } cached
-            && cached.Id == track.Id
-            && cached.Quality == quality
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            long current = _api.SessionRevision;
+            if (current == _observedNeteaseSessionRevision) return;
+            _observedNeteaseSessionRevision = current;
+            InvalidatePlaybackArtifacts(MusicSource.Netease, sessionOnly: true);
+        });
+    }
+
+    private void InvalidatePlaybackArtifacts(MusicSource source, bool sessionOnly = false)
+    {
+        bool Affected(PlaybackCacheKey key) => sessionOnly
+            ? key.NeteaseSessionRevision >= 0 && !IsPlaybackCurrent(key)
+            : key.Source == source || (source == MusicSource.Netease && key.NeteaseFallbackRevision >= 0);
+        if (_prefetchedUrl is { } cached && Affected(cached.Resolution.Key)) _prefetchedUrl = null;
+        if (_audioPrefetchKey is { } pending && Affected(pending))
+        {
+            _audioPrefetchCts?.Cancel();
+            _audioPrefetchKey = null;
+        }
+        foreach (var key in _bufferedAudio.Keys.Where(Affected).ToArray()) _bufferedAudio.Remove(key);
+        _player.InvalidateStalePreload();
+    }
+
+    private async Task<PlaybackResolution> ResolvePlayUrlAsync(TrackItem track, PlaybackCacheKey key, CancellationToken ct)
+    {
+        if (_prefetchedUrl is { } cached && cached.Resolution.Key.IsTrack(track)
+            && cached.Resolution.Key.Quality == key.Quality && IsPlaybackCurrent(cached.Resolution.Key)
             && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(5))
         {
             _prefetchedUrl = null;
-            return (cached.Url, cached.ActualQuality, null);
+            return cached.Resolution;
         }
 
         if (track.Source == MusicSource.QQ)
         {
-            var (qqUrl, qqActual, qqErr) = await _qq.GetSongUrlAsync(track.ExternalId, quality, track.MediaMid, ct);
-            if (!string.IsNullOrEmpty(qqUrl))
-                return (qqUrl, qqActual, null);
+            var (qqUrl, qqActual, qqErr) = await _qq.GetSongUrlAsync(track.ExternalId, key.Quality, track.MediaMid, ct);
+            if (!string.IsNullOrEmpty(qqUrl)) return new(key, qqUrl, qqActual);
 
-            // 跨源自动兜底：QQ 音乐未返回明文直链（104003 绿钻/加密/未登录等）时，自动从网易云曲库匹配同曲播放
             DiagnosticLogger.Info("QQFallback", $"QQ url unavailable for '{track.Name}' ({qqErr}), trying NetEase match");
-            var neFallbackUrl = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
+            var fallbackKey = key with { NeteaseSessionRevision = _api.SessionRevision,
+                NeteaseFallbackRevision = _playbackRevisions.Get(MusicSource.Netease) };
+            var (neFallbackUrl, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
             if (!string.IsNullOrEmpty(neFallbackUrl))
             {
                 DiagnosticLogger.Info("QQFallback", $"Matched NetEase fallback for '{track.Name}'");
-                _ = Dispatcher.BeginInvoke(() => ShowToast($"QQ 音乐该曲受限，已自动匹配网易云音源播放"));
-                return (neFallbackUrl, null, null);
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (IsPlaybackCurrent(fallbackKey) && !ct.IsCancellationRequested)
+                        ShowToast("QQ 音乐该曲受限，已自动匹配网易云音源播放");
+                });
+                return new(fallbackKey, neFallbackUrl, actual);
             }
-
-            return (null, null, qqErr);
+            return new(fallbackKey, null, Error: qqErr);
         }
 
-        var (url, level, _) = await _api.GetSongUrlAsync(track.Id, quality, ct);
-        return (url, AudioQualityExtensions.FromApiLevel(level), null);
+        var (url, level, _) = await _api.GetSongUrlAsync(track.Id, key.Quality, ct);
+        return new(key, url, AudioQualityExtensions.FromApiLevel(level));
     }
 
     /// <summary>
     /// 当 QQ 音乐某曲目无法获取明文播放直链时，按歌名+歌手在网易云搜索最相近的可用曲目作为自动兜底。
     /// </summary>
-    private async Task<string?> TryMatchNeteaseFallbackUrlAsync(TrackItem qqTrack, AudioQuality quality, CancellationToken ct)
+    private async Task<(string? Url, AudioQuality? ActualQuality)> TryMatchNeteaseFallbackUrlAsync(TrackItem qqTrack, AudioQuality quality, CancellationToken ct)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(qqTrack.Name))
-                return null;
+                return (null, null);
 
             string query = string.IsNullOrWhiteSpace(qqTrack.PrimaryArtistName)
                 ? qqTrack.Name
@@ -3943,7 +3984,7 @@ public partial class MainWindow : Window
 
             var candidates = await _api.SearchSongsAsync(query, 8, ct);
             if (candidates.Count == 0 || ct.IsCancellationRequested)
-                return null;
+                return (null, null);
 
             static string Norm(string s)
             {
@@ -3989,14 +4030,14 @@ public partial class MainWindow : Window
 
             foreach (var item in ranked)
             {
-                if (ct.IsCancellationRequested) return null;
-                var (neUrl, _, _) = await _api.GetSongUrlAsync(item.Track.Id, quality, ct);
+                if (ct.IsCancellationRequested) return (null, null);
+                var (neUrl, level, _) = await _api.GetSongUrlAsync(item.Track.Id, quality, ct);
                 if (!string.IsNullOrEmpty(neUrl))
-                    return neUrl;
+                    return (neUrl, AudioQualityExtensions.FromApiLevel(level));
             }
         }
         catch { }
-        return null;
+        return (null, null);
     }
 
     private async Task PlayTrackAsync(TrackItem track)
@@ -4005,7 +4046,7 @@ public partial class MainWindow : Window
         ReportCurrentTrackDurationIfNeeded();
 
         ++_prefetchRevision;
-        _player.InvalidatePreload(track.Id);
+        _player.InvalidatePreload(track);
         _qualityChangeCts?.Cancel();
         _playTrackCts?.Cancel();
         _playTrackCts?.Dispose();
@@ -4024,41 +4065,30 @@ public partial class MainWindow : Window
             var lyricsTask = LoadLyricsAsync(track, ct);
 
             // 若下一首已预打开则直接等 PlayUrl 原子互换（省去同步 Close 阻塞）；否则立刻静音卸载旧曲。
-            if (!_player.HasPreloadedTrack(track.Id))
+            if (!_player.HasPreloadedTrack(track))
                 _player.StopImmediatelyForSwitch();
-
-            AudioQuality targetQuality;
-            string? url, sourceError;
-            AudioQuality? actualQuality;
-            // 取链期间仍可从设置页切换偏好；旧档位响应不用于起播。
-            do
-            {
-                targetQuality = GetPreferredQuality(track.Source);
-                (url, actualQuality, sourceError) = await ResolvePlayUrlAsync(track, targetQuality, ct);
-                ct.ThrowIfCancellationRequested();
-            } while (targetQuality != GetPreferredQuality(track.Source));
-
-            if (string.IsNullOrEmpty(url))
-            {
-                ShowToast(sourceError ?? $"《{track.Name}》暂无可用播放地址（可能需要 VIP 或版权受限）");
-                return;
-            }
-
-            _actualQualityTrackId = track.Id;
-            _actualTrackQuality = actualQuality;
-            UpdateQualityBadgeTexts();
 
             if (_player.NetworkStreamingUnsupported)
             {
-                await PlayFromBufferAsync(track, url, cts, ct);
+                await PlayFromBufferAsync(track, cts, ct);
             }
             else
             {
-            // 单一常开 WASAPI 流直接起播（零磁盘写入）；下一首的直链解析与 256KB Range + 0.5s PCM 预解码
-            // 由 AudioPlayerService 在本曲剩余 ~14 秒时按需触发（防防盗链过期、内存增量 < 1MB）！
-            _player.PlayUrl(track, url, isLocalFile: false, fadeInMs: 0);
-            if (_isRoamingMode)
-                _ = FetchMoreRoamTracksIfNeededAsync();
+                var resolved = await PlaybackPreparation.PrepareAsync(() => CapturePlaybackKey(track),
+                    (key, token) => ResolvePlayUrlAsync(track, key, token),
+                    (value, _) => Task.FromResult(value), IsPlaybackCurrent, ct);
+                if (string.IsNullOrEmpty(resolved.Url))
+                {
+                    ShowToast(resolved.Error ?? $"《{track.Name}》暂无可用播放地址（可能需要 VIP 或版权受限）");
+                    return;
+                }
+                _actualQualityTrackId = track.Id;
+                _actualQualitySource = track.Source;
+                _actualTrackQuality = resolved.ActualQuality;
+                UpdateQualityBadgeTexts();
+                _player.PlayUrl(track, resolved.Url, isLocalFile: false, fadeInMs: 0,
+                    isValid: () => IsPlaybackCurrent(resolved.Key));
+                if (_isRoamingMode) _ = FetchMoreRoamTracksIfNeededAsync();
             }
 
             if (ReferenceEquals(_startingTrackCts, cts)) _startingTrackCts = null;
@@ -4086,7 +4116,7 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task PrefetchNextTrackWithSkipAsync(TrackItem initialNext)
     {
-        int revision = ++_prefetchRevision;
+        int revision = _prefetchRevision;
         var currentTrack = _player.CurrentTrack;
         try
         {
@@ -4094,18 +4124,15 @@ public partial class MainWindow : Window
             for (int offset = 1; offset <= 3; offset++)
             {
                 var candidate = offset == 1 ? initialNext : _player.PeekNextTrack(offset);
-                if (candidate == null) return;
-                if (_player.HasPreloadedTrack(candidate.Id)) return;
-
-                var quality = GetPreferredQuality(candidate.Source);
-                var (url, actualQ, _) = await ResolvePlayUrlAsync(candidate, quality, cts.Token);
-                // 旧请求失效应终止整个任务，不将过期的音质响应当作空链跳过。
+                if (candidate == null || _player.HasPreloadedTrack(candidate)) return;
+                var resolved = await ResolvePlayUrlAsync(candidate, CapturePlaybackKey(candidate), cts.Token);
                 if (cts.IsCancellationRequested || revision != _prefetchRevision ||
-                    !ReferenceEquals(currentTrack, _player.CurrentTrack) || quality != GetPreferredQuality(candidate.Source)) return;
-                if (!string.IsNullOrEmpty(url))
+                    !ReferenceEquals(currentTrack, _player.CurrentTrack) || !IsPlaybackCurrent(resolved.Key)) return;
+                if (!string.IsNullOrEmpty(resolved.Url))
                 {
-                    _prefetchedUrl = (candidate.Id, quality, url, actualQ, DateTime.UtcNow);
-                    _player.PreloadNextUrl(candidate.Id, url, isLocalFile: false);
+                    _prefetchedUrl = new(resolved, DateTime.UtcNow);
+                    _player.PreloadNextUrl(candidate, resolved.Url, isLocalFile: false,
+                        isValid: () => IsPlaybackCurrent(resolved.Key));
                     return;
                 }
             }
@@ -4115,35 +4142,28 @@ public partial class MainWindow : Window
 
     private async Task PrefetchNextTrackUrlAsync()
     {
-        int revision = ++_prefetchRevision;
         var currentTrack = _player.CurrentTrack;
         var next = _player.PeekNextTrack();
-        if (next == null)
-            return;
-
-        var quality = GetPreferredQuality(next.Source);
-        if (_prefetchedUrl is { } cached && cached.Id == next.Id && cached.Quality == quality)
-            return;
-
+        if (next == null) return;
+        var key = CapturePlaybackKey(next);
+        if (_prefetchedUrl is { } cached && cached.Resolution.Key.IsTrack(next) &&
+            cached.Resolution.Key.Quality == key.Quality && IsPlaybackCurrent(cached.Resolution.Key) &&
+            DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(5)) return;
+        int revision = _prefetchRevision;
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            var (url, actualQ, _) = await ResolvePlayUrlAsync(next, quality, cts.Token);
-            if (string.IsNullOrEmpty(url))
-                return;
-
-            if (cts.IsCancellationRequested || revision != _prefetchRevision ||
-                !ReferenceEquals(currentTrack, _player.CurrentTrack) || quality != GetPreferredQuality(next.Source)) return;
-            _prefetchedUrl = (next.Id, quality, url, actualQ, DateTime.UtcNow);
-
-            // 稍微延后 600ms 再在后台预打开下一首，避免和当前切歌动画/渲染抢占同一帧 UI 线程
+            var resolved = await ResolvePlayUrlAsync(next, key, cts.Token);
+            if (string.IsNullOrEmpty(resolved.Url) || cts.IsCancellationRequested ||
+                revision != _prefetchRevision || !ReferenceEquals(currentTrack, _player.CurrentTrack) ||
+                !IsPlaybackCurrent(resolved.Key)) return;
+            _prefetchedUrl = new(resolved, DateTime.UtcNow);
             await Task.Delay(600, cts.Token);
             if (!cts.IsCancellationRequested && revision == _prefetchRevision &&
                 ReferenceEquals(currentTrack, _player.CurrentTrack) &&
-                !_player.NetworkStreamingUnsupported && quality == GetPreferredQuality(next.Source))
-            {
-                _player.PreloadNextUrl(next.Id, url, isLocalFile: false);
-            }
+                !_player.NetworkStreamingUnsupported && IsPlaybackCurrent(resolved.Key))
+                _player.PreloadNextUrl(next, resolved.Url, isLocalFile: false,
+                    isValid: () => IsPlaybackCurrent(resolved.Key));
         }
         catch { }
     }
@@ -4157,8 +4177,9 @@ public partial class MainWindow : Window
         ++_prefetchRevision;
         _qualityChangeCts?.Cancel();
         _actualQualityTrackId = track.Id;
-        _actualTrackQuality = _prefetchedUrl is { } prefetched && prefetched.Id == track.Id
-            ? prefetched.ActualQuality : null;
+        _actualQualitySource = track.Source;
+        _actualTrackQuality = _prefetchedUrl is { } prefetched && prefetched.Resolution.Key.IsTrack(track) &&
+            IsPlaybackCurrent(prefetched.Resolution.Key) ? prefetched.Resolution.ActualQuality : null;
         _prefetchedUrl = null;
         UpdateQualityBadgeTexts();
         _playTrackCts?.Cancel();
@@ -4183,140 +4204,117 @@ public partial class MainWindow : Window
         catch { }
     }
 
-    /// <summary>本地缓冲：曲目 id → 已下好的临时音频文件。</summary>
-    private readonly Dictionary<long, string> _bufferedAudio = [];
-
+    /// <summary>本地缓冲按来源、曲目、音质及会话修订隔离。</summary>
+    private readonly Dictionary<PlaybackCacheKey, BufferedPlayback> _bufferedAudio = [];
     private Task? _audioPrefetchTask;
     private CancellationTokenSource? _audioPrefetchCts;
-    private long _audioPrefetchId;
+    private PlaybackCacheKey? _audioPrefetchKey;
 
-    /// <summary>
-    /// 用「下载到临时文件再播放」的方式起播。WMP 网络流不可用的机器会一直走这条路。
-    /// 命中预下载就算秒开；没命中才提示一次缓冲。
-    /// </summary>
-    private async Task PlayFromBufferAsync(TrackItem track, string url, CancellationTokenSource? cts, CancellationToken ct)
+    private async Task<PlaybackResolution> PrepareBufferedPlaybackAsync(TrackItem track, PlaybackResolution resolved, CancellationToken ct)
     {
-        string? file = null;
-
-        if (_bufferedAudio.TryGetValue(track.Id, out var cached) && File.Exists(cached))
+        if (_bufferedAudio.TryGetValue(resolved.Key, out var cached) && File.Exists(cached.Path))
+            return resolved with { Url = cached.Path, ActualQuality = cached.ActualQuality };
+        if (_audioPrefetchTask is { } pending && _audioPrefetchKey == resolved.Key)
         {
-            file = cached;
+            await pending.WaitAsync(ct);
+            if (_bufferedAudio.TryGetValue(resolved.Key, out var ready) && File.Exists(ready.Path))
+                return resolved with { Url = ready.Path, ActualQuality = ready.ActualQuality };
         }
-        else if (_audioPrefetchTask is { } pending && _audioPrefetchId == track.Id)
+        bool isQqUrl = PlaybackPreparation.IsQqCdnUrl(resolved.Url!);
+        var file = isQqUrl
+            ? await _qq.DownloadAudioToTempFileAsync(resolved.Url!, track.Id, ct)
+            : await _api.DownloadAudioToTempFileAsync(resolved.Url!, track.Id, ct);
+        if (string.IsNullOrEmpty(file) && isQqUrl && track.Source == MusicSource.QQ)
         {
-            // 下一首的预下载刚好在进行：等它，比重新发起一次更快
-            try { await pending.WaitAsync(ct); } catch { }
-            if (_bufferedAudio.TryGetValue(track.Id, out var ready) && File.Exists(ready))
-                file = ready;
-        }
-
-        if (file == null)
-        {
-            // 按实际 URL 域名分流下载器（QQ→网易云跨源兜底后的 URL 不含 qq.com，必须走网易云 HttpClient）
-            bool isQqUrl = url.Contains("qq.com", StringComparison.OrdinalIgnoreCase);
-            file = isQqUrl
-                ? await _qq.DownloadAudioToTempFileAsync(url, track.Id, ct)
-                : await _api.DownloadAudioToTempFileAsync(url, track.Id, ct);
-
-            // 若 QQ CDN 缓冲失败（403/节点异常/加密流），自动尝试跨源匹配网易云直链直接起播
-            if (string.IsNullOrEmpty(file) && isQqUrl && track.Source == MusicSource.QQ)
+            var fallbackKey = resolved.Key with { NeteaseSessionRevision = _api.SessionRevision,
+                NeteaseFallbackRevision = _playbackRevisions.Get(MusicSource.Netease) };
+            var (fallback, actual) = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
+            if (!string.IsNullOrEmpty(fallback))
             {
-                DiagnosticLogger.Info("QQFallback", $"QQ CDN buffer failed for '{track.Name}', trying NetEase stream fallback");
-                var neUrl = await TryMatchNeteaseFallbackUrlAsync(track, GetPreferredQuality(MusicSource.Netease), ct);
-                if (!string.IsNullOrEmpty(neUrl) && !ct.IsCancellationRequested && !IsStaleFallback(track, cts))
-                {
-                    ShowToast("QQ 音乐节点缓冲异常，已自动切换网易云音源播放");
-                    _player.PlayUrl(track, neUrl, isLocalFile: false, fadeInMs: 0);
-                    return;
-                }
+                file = await _api.DownloadAudioToTempFileAsync(fallback, track.Id, ct);
+                resolved = resolved with { Key = fallbackKey, ActualQuality = actual };
             }
         }
-
-        if (ct.IsCancellationRequested || IsStaleFallback(track, cts))
-            return;
-
-        if (string.IsNullOrEmpty(file) || !File.Exists(file))
-        {
-            ShowToast($"《{track.Name}》缓冲失败，请检查网络");
-            return;
-        }
-
-        var localFile = file;
-        _bufferedAudio[track.Id] = localFile;
-        TrimBufferedAudio(keepId: track.Id);
-        _player.PlayUrl(track, localFile, isLocalFile: true, fadeInMs: 0);
-        _ = PrefetchNextTrackAudioAsync();
-        if (_isRoamingMode)
-            _ = FetchMoreRoamTracksIfNeededAsync();
+        return resolved with { Url = file };
     }
 
-    /// <summary>只留当前在放的那首（以及正在预下载的下一首），避免临时文件越攒越多。</summary>
-    private void TrimBufferedAudio(long keepId)
+    private async Task PlayFromBufferAsync(TrackItem track, CancellationTokenSource? cts, CancellationToken ct)
     {
-        foreach (var key in _bufferedAudio.Keys.ToList())
+        var prepared = await PlaybackPreparation.PrepareAsync(() => CapturePlaybackKey(track),
+            (key, token) => ResolvePlayUrlAsync(track, key, token),
+            (value, token) => PrepareBufferedPlaybackAsync(track, value, token), IsPlaybackCurrent, ct);
+        if (ct.IsCancellationRequested || IsStaleFallback(track, cts) || !IsPlaybackCurrent(prepared.Key)) return;
+        if (string.IsNullOrEmpty(prepared.Url) || !File.Exists(prepared.Url))
         {
-            if (key == keepId || key == _audioPrefetchId)
-                continue;
+            ShowToast(prepared.Error ?? $"《{track.Name}》缓冲失败，请检查网络");
+            return;
+        }
+        _bufferedAudio[prepared.Key] = new(prepared.Url, prepared.ActualQuality);
+        TrimBufferedAudio(prepared.Key);
+        _actualQualityTrackId = track.Id;
+        _actualQualitySource = track.Source;
+        _actualTrackQuality = prepared.ActualQuality;
+        UpdateQualityBadgeTexts();
+        _player.PlayUrl(track, prepared.Url, isLocalFile: true, fadeInMs: 0,
+            isValid: () => IsPlaybackCurrent(prepared.Key));
+        _ = PrefetchNextTrackAudioAsync();
+        if (_isRoamingMode) _ = FetchMoreRoamTracksIfNeededAsync();
+    }
 
-            var path = _bufferedAudio[key];
+    private void TrimBufferedAudio(PlaybackCacheKey keepKey)
+    {
+        foreach (var key in _bufferedAudio.Keys.ToArray())
+        {
+            if (key == keepKey || key == _audioPrefetchKey) continue;
+            var path = _bufferedAudio[key].Path;
             _bufferedAudio.Remove(key);
+            if (_bufferedAudio.Values.Any(value => value.Path == path)) continue;
             try { File.Delete(path); } catch { }
         }
     }
 
-    /// <summary>
-    /// 把下一首整首预先下载到本地临时文件，并直接用本地文件预打开到 _preloadPlayer。
-    /// 彻底消除网络流暂停后的二次重缓冲音频卡顿，连听专辑和手动切下一首都能如本地 SSD 般丝滑！
-    /// </summary>
-    private async Task PrefetchNextTrackAudioAsync()
+    private Task PrefetchNextTrackAudioAsync()
     {
         var next = _player.PeekNextTrack();
-        if (next == null)
-            return;
-
-        if (_bufferedAudio.TryGetValue(next.Id, out var existing) && File.Exists(existing))
+        if (next == null) return Task.CompletedTask;
+        var key = CapturePlaybackKey(next);
+        var cached = _bufferedAudio.FirstOrDefault(pair => pair.Key.IsTrack(next) &&
+            pair.Key.Quality == key.Quality && IsPlaybackCurrent(pair.Key) && File.Exists(pair.Value.Path));
+        if (cached.Value != null)
         {
-            _player.PreloadNextUrl(next.Id, existing, isLocalFile: true);
-            return;
+            _player.PreloadNextUrl(next, cached.Value.Path, isLocalFile: true,
+                isValid: () => IsPlaybackCurrent(cached.Key));
+            return Task.CompletedTask;
         }
-
-        if (_audioPrefetchId == next.Id && _audioPrefetchTask is { IsCompleted: false })
-            return;
-
+        if (_audioPrefetchKey is { } pendingKey && pendingKey.IsTrack(next) &&
+            IsPlaybackCurrent(pendingKey) && _audioPrefetchTask is { IsCompleted: false }) return _audioPrefetchTask;
         _audioPrefetchCts?.Cancel();
         _audioPrefetchCts?.Dispose();
         _audioPrefetchCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         var ct = _audioPrefetchCts.Token;
-        var quality = GetPreferredQuality(next.Source);
+        _audioPrefetchKey = key;
+        return _audioPrefetchTask = DownloadNextAsync();
 
-        _audioPrefetchId = next.Id;
-        _audioPrefetchTask = Task.Run(async () =>
+        async Task DownloadNextAsync()
         {
             try
             {
-                // 稍微避开当前歌曲起播前 2.5 秒的带宽峰值，随即全速把下一首预缓存到本地 SSD
-                await Task.Delay(TimeSpan.FromMilliseconds(2500), ct);
-
-                var (url, _, _) = await ResolvePlayUrlAsync(next, quality, ct);
-                if (string.IsNullOrEmpty(url) || ct.IsCancellationRequested)
-                    return;
-
-                var file = next.Source == MusicSource.QQ
-                    ? await _qq.DownloadAudioToTempFileAsync(url, next.Id, ct)
-                    : await _api.DownloadAudioToTempFileAsync(url, next.Id, ct);
-                if (!string.IsNullOrEmpty(file) && File.Exists(file) && !ct.IsCancellationRequested)
-                {
-                    _ = Dispatcher.BeginInvoke(() =>
-                    {
-                        if (ct.IsCancellationRequested || quality != GetPreferredQuality(next.Source)) return;
-                        _bufferedAudio[next.Id] = file;
-                        if (_player.PeekNextTrack()?.Id == next.Id)
-                            _player.PreloadNextUrl(next.Id, file, isLocalFile: true);
-                    });
-                }
+                await Task.Delay(2500, ct);
+                if (!IsPlaybackCurrent(key)) return;
+                var resolved = await ResolvePlayUrlAsync(next, key, ct);
+                if (ct.IsCancellationRequested || !IsPlaybackCurrent(resolved.Key) || string.IsNullOrEmpty(resolved.Url)) return;
+                _audioPrefetchKey = resolved.Key;
+                var file = PlaybackPreparation.IsQqCdnUrl(resolved.Url)
+                    ? await _qq.DownloadAudioToTempFileAsync(resolved.Url, next.Id, ct)
+                    : await _api.DownloadAudioToTempFileAsync(resolved.Url, next.Id, ct);
+                if (ct.IsCancellationRequested || !IsPlaybackCurrent(resolved.Key) || string.IsNullOrEmpty(file) || !File.Exists(file)) return;
+                _bufferedAudio[resolved.Key] = new(file, resolved.ActualQuality);
+                if (_player.PeekNextTrack() is { } candidate && resolved.Key.IsTrack(candidate))
+                    _player.PreloadNextUrl(next, file, isLocalFile: true, isValid: () => IsPlaybackCurrent(resolved.Key));
             }
+            catch (OperationCanceledException) { }
             catch { }
-        }, ct);
+        }
     }
 
     /// <summary>
@@ -4330,7 +4328,7 @@ public partial class MainWindow : Window
         if (cts?.IsCancellationRequested == true)
             return true;
         // CurrentTrack 已经换成别的歌（例如用户点了另一首）→ 本次降级作废
-        return _player.CurrentTrack is TrackItem current && current.Id != track.Id;
+        return _player.CurrentTrack is TrackItem current && (current.Id != track.Id || current.Source != track.Source);
     }
 
     /// <summary>
@@ -4348,7 +4346,7 @@ public partial class MainWindow : Window
 
             // 保持当前音质，不再降级到 128k：网络流打不开多半是本机 WMP 的问题，
             // 下载下来的同一份文件（哪怕是 flac）用 Media Foundation 是可以正常解码的。
-            await PlayFromBufferAsync(track, failedUrl, cts, ct);
+            await PlayFromBufferAsync(track, cts, ct);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -5372,11 +5370,11 @@ public partial class MainWindow : Window
         var curTrack = _player.CurrentTrack;
         var badgeSource = curTrack?.Source ?? _activeSource;
         var targetQuality = GetPreferredQuality(badgeSource);
-        var displayQuality = (curTrack != null && _actualQualityTrackId == curTrack.Id && _actualTrackQuality is { } actual)
+        var displayQuality = (curTrack != null && _actualQualityTrackId == curTrack.Id && _actualQualitySource == curTrack.Source && _actualTrackQuality is { } actual)
             ? actual
             : targetQuality;
 
-        bool known = curTrack != null && _actualQualityTrackId == curTrack.Id && _actualTrackQuality.HasValue;
+        bool known = curTrack != null && _actualQualityTrackId == curTrack.Id && _actualQualitySource == curTrack.Source && _actualTrackQuality.HasValue;
         BigQualityBadge.Content = curTrack != null && !known ? "音质待确认" : displayQuality.ToBadgeText(badgeSource);
         BigQualityBadge.ToolTip = displayQuality < targetQuality
             ? $"目标音质：{targetQuality.ToBadgeText(badgeSource)} · 当前账号/曲目实际播放：{displayQuality.ToBadgeText(badgeSource)}（点击切换）"
@@ -6798,6 +6796,7 @@ public partial class MainWindow : Window
         _peakMeter.Dispose();
         _taskbarPreview.Dispose();
         _player.Dispose();
+        _api.SessionChanged -= OnNeteaseSessionChanged;
         _api.Dispose();
         _imageCache.Dispose();
         _qq.Dispose();

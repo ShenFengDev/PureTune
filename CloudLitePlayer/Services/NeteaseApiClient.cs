@@ -23,6 +23,9 @@ public class NeteaseApiClient : IDisposable
     private readonly object _sessionLock = new();
     private readonly SemaphoreSlim _qrGate = new(1, 1);
     private readonly HttpClient _http;
+    private readonly HttpClient _audioHttp;
+    private readonly NeteaseAudioUrlPolicy _audioPolicy;
+    internal Action<string, JsonElement>? RequestPayloadObserver { get; set; }
     private readonly string? _sessionFilePath;
     private long _sessionRevision;
     private QrCandidate? _qrCandidate;
@@ -45,11 +48,15 @@ public class NeteaseApiClient : IDisposable
     }
 
     public UserProfile CurrentUser { get; private set; } = new();
+    public long SessionRevision => Interlocked.Read(ref _sessionRevision);
+    /// <summary>Queued after a revision changes; callbacks may arrive out of order. Read SessionRevision before using cached state.</summary>
+    public event Action<long>? SessionChanged;
 
     public NeteaseApiClient() : this(CreateHandler(), DefaultSessionPath()) { }
 
     /// <summary>Inject a transport for offline verification. A null path disables session-file I/O.</summary>
-    public NeteaseApiClient(HttpMessageHandler handler, string? sessionFilePath = null)
+    public NeteaseApiClient(HttpMessageHandler handler, string? sessionFilePath = null,
+        NeteaseAudioUrlPolicy? audioPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(handler);
         if (handler is HttpClientHandler native)
@@ -58,6 +65,8 @@ public class NeteaseApiClient : IDisposable
             native.AllowAutoRedirect = false;
         }
         _sessionFilePath = sessionFilePath;
+        _audioPolicy = audioPolicy ?? new NeteaseAudioUrlPolicy();
+        _audioHttp = _audioPolicy.CreateHttpClient();
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", UserAgent);
         _http.DefaultRequestHeaders.TryAddWithoutValidation("Referer", BaseUrl + "/");
@@ -98,10 +107,22 @@ public class NeteaseApiClient : IDisposable
         lock (_sessionLock) return _cookies;
     }
 
-    private void ClearUrlCache(bool sessionChanged = true)
+    private void ClearUrlCache()
     {
-        if (sessionChanged) Interlocked.Increment(ref _sessionRevision);
+        var revision = Interlocked.Increment(ref _sessionRevision);
         lock (_urlCacheLock) _urlCache.Clear();
+        var subscribers = SessionChanged?.GetInvocationList();
+        if (subscribers == null) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            // Never execute external callbacks synchronously under _sessionLock. One subscriber's
+            // failure must not prevent the others from invalidating their state.
+            foreach (var subscriber in subscribers)
+            {
+                try { ((Action<long>)subscriber)(revision); }
+                catch (Exception) { }
+            }
+        });
     }
 
     private void LoadSession()
@@ -171,6 +192,7 @@ public class NeteaseApiClient : IDisposable
         var csrf = GetCsrfToken(cookies);
         outgoing["e_r"] = false;
         outgoing["csrf_token"] = csrf;
+        RequestPayloadObserver?.Invoke(path, JsonSerializer.SerializeToElement(outgoing));
         var encrypted = NeteaseCrypto.EncryptWeApi(JsonSerializer.Serialize(outgoing));
         var url = BaseUrl + path;
         if (!string.IsNullOrEmpty(csrf))
@@ -197,6 +219,7 @@ public class NeteaseApiClient : IDisposable
         var outgoing = Payload(payload);
         outgoing["e_r"] = false;
         outgoing["header"] = header;
+        RequestPayloadObserver?.Invoke(apiPath, JsonSerializer.SerializeToElement(outgoing));
         var encrypted = NeteaseCrypto.EncryptEApi(apiPath, JsonSerializer.Serialize(outgoing));
         return await SendFormAsync(EapiBaseUrl + apiPath.Replace("/api/", "/eapi/"), encrypted,
             UserAgent, cookies, ct);
@@ -294,7 +317,7 @@ public class NeteaseApiClient : IDisposable
     private void InvalidateRotatedSession(CookieContainer cookies, string previous)
     {
         if (ReferenceEquals(cookies, _cookies) && previous != CookieValue(cookies, "MUSIC_U") + "|" + CookieValue(cookies, "MUSIC_A"))
-            ClearUrlCache(sessionChanged: false);
+            ClearUrlCache();
     }
 
     private static long ReadLong(JsonElement value, string property)
@@ -313,7 +336,7 @@ public class NeteaseApiClient : IDisposable
 
     // Cancellation, throttling and risk challenges must reach callers, not trigger endpoint ladders.
     private static bool CanIgnoreEndpointError(Exception error, CancellationToken ct) =>
-        !ct.IsCancellationRequested && error is not OperationCanceledException &&
+        !ct.IsCancellationRequested &&
         error is not ServiceException { Code: 405 or 429 or 460 or 461 or 462 or 480 or 481 or 8821 } &&
         error is not HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized };
 
@@ -321,15 +344,22 @@ public class NeteaseApiClient : IDisposable
 
     public async Task<string?> CreateQrKeyAsync(CancellationToken ct = default)
     {
-        await _qrGate.WaitAsync(ct);
-        QrCandidate? candidate = null;
+        ct.ThrowIfCancellationRequested();
+        QrCandidate candidate;
+        lock (_sessionLock)
+        {
+            // Invalidate the old key immediately, including a profile fetch currently holding the gate.
+            candidate = new QrCandidate { SessionRevision = _sessionRevision };
+            ApplyPcIdentity(candidate.Cookies);
+            _qrCandidate = candidate;
+        }
+        var enteredGate = false;
         try
         {
+            await _qrGate.WaitAsync(ct);
+            enteredGate = true;
             lock (_sessionLock)
-            {
-                candidate = new QrCandidate { SessionRevision = _sessionRevision };
-                _qrCandidate = candidate;
-            }
+                if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision) return null;
             using var document = await SendFormAsync(BaseUrl + "/api/login/qrcode/unikey",
                 new Dictionary<string, string> { ["type"] = "3" }, UserAgent, candidate.Cookies, ct);
             var root = document.RootElement;
@@ -349,7 +379,7 @@ public class NeteaseApiClient : IDisposable
                 if (ReferenceEquals(candidate, _qrCandidate)) _qrCandidate = null;
             throw;
         }
-        finally { _qrGate.Release(); }
+        finally { if (enteredGate) _qrGate.Release(); }
     }
 
     public static string GetQrLoginUrl(string unikey) => BaseUrl + "/login?codekey=" + Uri.EscapeDataString(unikey);
@@ -390,12 +420,14 @@ public class NeteaseApiClient : IDisposable
                 }
             }
             var user = await FetchProfileAsync(candidate.Cookies, ct);
-            if (!user.IsLoggedIn) return (802, "已确认，正在等待账号会话生效。");
             lock (_sessionLock)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!ReferenceEquals(candidate, _qrCandidate) || candidate.SessionRevision != _sessionRevision)
                     return (800, "二维码已失效，请刷新。");
+                if (!user.IsLoggedIn || (CookieValue(candidate.Cookies, "MUSIC_U").Length == 0 &&
+                    CookieValue(candidate.Cookies, "MUSIC_A").Length == 0))
+                    return (802, "已确认，正在等待账号会话生效。");
                 ApplyPcIdentity(candidate.Cookies);
                 _cookies = candidate.Cookies;
                 CurrentUser = user;
@@ -406,7 +438,7 @@ public class NeteaseApiClient : IDisposable
             }
             return (803, "登录成功。");
         }
-        catch (OperationCanceledException)
+        catch
         {
             lock (_sessionLock)
                 if (ReferenceEquals(candidate, _qrCandidate)) _qrCandidate = null;
@@ -444,16 +476,43 @@ public class NeteaseApiClient : IDisposable
 
     public async Task<UserProfile> RefreshUserProfileAsync(CancellationToken ct = default)
     {
-        var cookies = SessionCookies();
-        var user = await FetchProfileAsync(cookies, ct);
-        lock (_sessionLock)
+        // One bounded re-read permits a response's own ticket rotation without publishing a stale profile.
+        for (var attempt = 0; attempt < 2; attempt++)
         {
+            CookieContainer cookies;
+            long revision;
+            lock (_sessionLock) { cookies = _cookies; revision = _sessionRevision; }
+            UserProfile user;
+            try { user = await FetchProfileAsync(cookies, ct); }
+            catch (Exception error) when (!ct.IsCancellationRequested &&
+                error is HttpRequestException or OperationCanceledException or JsonException)
+            {
+                user = new UserProfile();
+            }
+            lock (_sessionLock)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(cookies, _cookies)) return CurrentUser;
+                if (revision != _sessionRevision)
+                {
+                    if (attempt == 0) continue;
+                    return CurrentUser;
+                }
+                if (CookieValue(cookies, "MUSIC_U").Length == 0 && CookieValue(cookies, "MUSIC_A").Length == 0)
+                    user = new UserProfile();
+                var accountChanged = CurrentUser.UserId != user.UserId;
+                CurrentUser = user;
+                if (accountChanged) ClearUrlCache();
+            }
+            if (!user.IsLoggedIn)
+            {
+                try { await EnsureGuestCookieAsync(ct); }
+                catch (Exception error) when (!ct.IsCancellationRequested &&
+                    error is HttpRequestException or OperationCanceledException or JsonException) { }
+            }
             ct.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(cookies, _cookies)) return CurrentUser;
-            if (CurrentUser.UserId != user.UserId) ClearUrlCache();
-            CurrentUser = user;
+            return CurrentUser;
         }
-        if (!user.IsLoggedIn) await EnsureGuestCookieAsync(ct);
         return CurrentUser;
     }
 
@@ -1357,6 +1416,15 @@ public class NeteaseApiClient : IDisposable
                     return (cached.Url, cached.Level, cached.Size);
         }
         var result = await FetchSongUrlCoreAsync(songId, quality, ct);
+        if (result.Url != null)
+        {
+            try { await _audioPolicy.ValidateAsync(new Uri(result.Url), ct); }
+            catch (Exception error) when (!ct.IsCancellationRequested &&
+                error is HttpRequestException or System.Net.Sockets.SocketException or OperationCanceledException)
+            {
+                return (null, null, 0);
+            }
+        }
         ct.ThrowIfCancellationRequested();
         lock (_sessionLock)
         {
@@ -1401,7 +1469,7 @@ public class NeteaseApiClient : IDisposable
                 if (locked) return (null, null, 0);
                 if (!string.IsNullOrEmpty(result.Url)) return result;
             }
-            catch (Exception error) when (CanTryAnotherSongEndpoint(error)) { }
+            catch (Exception error) when (CanTryAnotherSongEndpoint(error, ct)) { }
         }
 
         foreach (var bitrate in new[] { 999000, 320000, 192000, 128000 }.Where(value => value <= requestedBitrate))
@@ -1417,53 +1485,57 @@ public class NeteaseApiClient : IDisposable
                 if (locked) return (null, null, 0);
                 if (!string.IsNullOrEmpty(result.Url)) return result;
             }
-            catch (Exception error) when (CanTryAnotherSongEndpoint(error)) { }
+            catch (Exception error) when (CanTryAnotherSongEndpoint(error, ct)) { }
         }
         return (null, null, 0);
     }
 
-    private static bool CanTryAnotherSongEndpoint(Exception error) => error switch
+    private static bool CanTryAnotherSongEndpoint(Exception error, CancellationToken ct) => !ct.IsCancellationRequested && error switch
     {
-        ServiceException service => service.Code is 70 or 400 or 404 or 501,
-        HttpRequestException http => http.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NotImplemented,
+        ServiceException service => service.Code is 70 or 400 or 404 or 500 or 501 or 502 or 503 or 504,
+        HttpRequestException http => http.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NotImplemented or
+            HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout,
         _ => false
     };
 
     public async Task<string?> DownloadAudioToTempFileAsync(string url, long songId, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        if (!NeteaseAudioUrlPolicy.TryGetTrustedUri(url, out var uri)) return null;
+        string? filePath = null;
+        var completed = false;
         try
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "CloudLitePlayer");
             Directory.CreateDirectory(tempDir);
-
-            // Clean old temp audio files so disk never grows.
-            // 只删 30 分钟以前的文件：以前是“全部删除”，会把正在播放的那个 stream_* 一起删掉，
-            // 导致下一首的兼容模式降级播放把当前歌曲的文件干掉。
             var threshold = DateTime.UtcNow - TimeSpan.FromMinutes(30);
             foreach (var old in Directory.GetFiles(tempDir, "stream_*"))
             {
                 try
                 {
-                    if (File.GetLastWriteTimeUtc(old) < threshold)
-                        File.Delete(old);
+                    if (File.GetLastWriteTimeUtc(old) < threshold) File.Delete(old);
                 }
-                catch (Exception error) when (CanIgnoreEndpointError(error, ct)) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             }
 
-            string ext = ".mp3";
-            if (url.Contains(".flac", StringComparison.OrdinalIgnoreCase)) ext = ".flac";
-            else if (url.Contains(".m4a", StringComparison.OrdinalIgnoreCase)) ext = ".m4a";
-
-            var filePath = Path.Combine(tempDir, $"stream_{songId}_{Environment.TickCount64}{ext}");
-            using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-            resp.EnsureSuccessStatusCode();
-            await using var fs = File.Create(filePath);
-            await resp.Content.CopyToAsync(fs, ct);
+            var extension = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
+            if (extension is not (".flac" or ".m4a")) extension = ".mp3";
+            filePath = Path.Combine(tempDir, $"stream_{songId}_{Guid.NewGuid():N}{extension}");
+            using var response = await _audioPolicy.GetAsync(_audioHttp, uri, ct);
+            await using (var file = File.Create(filePath))
+                await response.Content.CopyToAsync(file, ct);
+            ct.ThrowIfCancellationRequested();
+            completed = true;
             return filePath;
         }
-        catch (Exception error) when (CanIgnoreEndpointError(error, ct))
+        catch (Exception error) when (CanIgnoreEndpointError(error, ct)) { return null; }
+        finally
         {
-            return null;
+            if (!completed && filePath != null)
+            {
+                try { File.Delete(filePath); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 
@@ -1495,8 +1567,8 @@ public class NeteaseApiClient : IDisposable
                 var size = item.TryGetProperty("size", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetInt64() : 0;
                 if (string.IsNullOrWhiteSpace(level) && bitrate > 0)
                     level = bitrate >= 900000 ? "lossless" : bitrate >= 256000 ? "exhigh" : bitrate >= 160000 ? "higher" : "standard";
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "https" || uri.Scheme == "http"))
-                    return (url, level, size);
+                if (NeteaseAudioUrlPolicy.TryGetTrustedUri(url, out var uri))
+                    return (uri.AbsoluteUri, level, size);
             }
         }
         return (null, null, 0);
@@ -1649,5 +1721,6 @@ public class NeteaseApiClient : IDisposable
     public void Dispose()
     {
         _http.Dispose();
+        _audioHttp.Dispose();
     }
 }
