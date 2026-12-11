@@ -583,6 +583,49 @@ public class NeteaseApiClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// 获取网易云音乐官方「心动模式」智能推荐列表（/weapi/playmode/intelligence/list）：
+    /// 根据指定种子歌曲与“我喜欢的音乐”歌单 ID，返回官方红心与相似推荐穿插的心动队列。
+    /// </summary>
+    public async Task<List<TrackItem>> GetHeartbeatListAsync(long songId, long playlistId, long startSongId = 0, CancellationToken ct = default)
+    {
+        var list = new List<TrackItem>();
+        if (songId <= 0 || playlistId <= 0)
+            return list;
+
+        try
+        {
+            using var doc = await PostWeApiAsync("/weapi/playmode/intelligence/list", new
+            {
+                songId,
+                type = "fromPlayOne",
+                playlistId,
+                startMusicId = startSongId > 0 ? startSongId : songId,
+                count = 1
+            }, ct);
+
+            if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+            {
+                var seen = new HashSet<long>();
+                int idx = 1;
+                foreach (var item in dataArr.EnumerateArray())
+                {
+                    if (item.TryGetProperty("songInfo", out var songEl) && songEl.ValueKind == JsonValueKind.Object)
+                    {
+                        var track = ParseTrack(songEl, idx++);
+                        if (track.Id > 0 && seen.Add(track.Id))
+                            list.Add(track);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLogger.Warn("NeteaseAPI", $"GetHeartbeatListAsync failed: {ex.Message}");
+        }
+        return list;
+    }
+
     public async Task<List<TrackItem>> GetPersonalFmAsync(CancellationToken ct = default)
     {
         var list = new List<TrackItem>();
@@ -922,6 +965,144 @@ public class NeteaseApiClient : IDisposable
                 artistId,
                 artistIds = $"[{artistId}]"
             }, ct);
+            return doc.RootElement.TryGetProperty("code", out var c) && c.GetInt32() == 200;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<(bool Ok, bool AlreadyExists)> AddTrackToPlaylistAsync(long playlistId, long trackId, CancellationToken ct = default)
+    {
+        if (!CurrentUser.IsLoggedIn || playlistId <= 0 || trackId <= 0)
+            return (false, false);
+        try
+        {
+            using var doc = await PostWeApiAsync("/weapi/playlist/manipulate/tracks", new
+            {
+                op = "add",
+                pid = playlistId,
+                trackIds = $"[{trackId}]",
+                imme = "true"
+            }, ct);
+            int code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetInt32() : 0;
+            if (code == 200) return (true, false);
+            if (code == 502) return (false, true);
+            return (false, false);
+        }
+        catch
+        {
+            return (false, false);
+        }
+    }
+
+    /// <summary>获取当前登录网易云账号的「音乐云盘」曲目列表（自动分页拉取，最多 1000 首）。</summary>
+    public async Task<(List<TrackItem> Tracks, int TotalCount, long UsedSize, long MaxSize)> GetCloudDiskTracksAsync(CancellationToken ct = default)
+    {
+        var tracks = new List<TrackItem>();
+        int totalCount = 0;
+        long usedSize = 0;
+        long maxSize = 0;
+
+        if (!CurrentUser.IsLoggedIn)
+            return (tracks, 0, 0, 0);
+
+        const int pageSize = 200;
+        int offset = 0;
+        int index = 1;
+
+        try
+        {
+            while (offset < 1000)
+            {
+                using var doc = await PostWeApiAsync("/weapi/v1/cloud/get", new { limit = pageSize, offset }, ct);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("code", out var codeEl) || codeEl.GetInt32() != 200)
+                    break;
+
+                if (offset == 0)
+                {
+                    if (root.TryGetProperty("count", out var cntEl) && cntEl.ValueKind == JsonValueKind.Number)
+                        totalCount = cntEl.GetInt32();
+                    usedSize = ReadLongFlexible(root, "size");
+                    maxSize = ReadLongFlexible(root, "maxSize");
+                }
+
+                if (!root.TryGetProperty("data", out var dataEl) || dataEl.ValueKind != JsonValueKind.Array || dataEl.GetArrayLength() == 0)
+                    break;
+
+                foreach (var item in dataEl.EnumerateArray())
+                {
+                    TrackItem? t = null;
+                    if (item.TryGetProperty("simpleSong", out var simple) && simple.ValueKind == JsonValueKind.Object)
+                    {
+                        t = ParseTrack(simple, index);
+                    }
+
+                    long cloudSongId = item.TryGetProperty("songId", out var sidEl) && sidEl.ValueKind == JsonValueKind.Number ? sidEl.GetInt64() : 0;
+                    string cloudName = item.TryGetProperty("songName", out var snEl) ? snEl.GetString() ?? "" : "";
+                    string cloudArtist = item.TryGetProperty("artist", out var arEl) ? arEl.GetString() ?? "" : "";
+                    string cloudAlbum = item.TryGetProperty("album", out var alEl) ? alEl.GetString() ?? "" : "";
+
+                    if (t == null)
+                    {
+                        t = new TrackItem
+                        {
+                            Id = cloudSongId,
+                            Name = string.IsNullOrWhiteSpace(cloudName) ? "云盘曲目" : cloudName,
+                            Artists = string.IsNullOrWhiteSpace(cloudArtist) ? "未知歌手" : cloudArtist,
+                            Album = cloudAlbum,
+                            Index = index
+                        };
+                    }
+                    else
+                    {
+                        if (t.Id <= 0 && cloudSongId > 0) t.Id = cloudSongId;
+                        if (string.IsNullOrWhiteSpace(t.Name) && !string.IsNullOrWhiteSpace(cloudName)) t.Name = cloudName;
+                        if (string.IsNullOrWhiteSpace(t.Artists) && !string.IsNullOrWhiteSpace(cloudArtist))
+                        {
+                            t.Artists = cloudArtist;
+                            t.ArtistList = [new ArtistRef { Id = 0, Name = cloudArtist, HasTrailingSeparator = false }];
+                        }
+                        if (string.IsNullOrWhiteSpace(t.Album) && !string.IsNullOrWhiteSpace(cloudAlbum)) t.Album = cloudAlbum;
+                    }
+
+                    if (t.Id > 0)
+                    {
+                        tracks.Add(t);
+                        index++;
+                    }
+                }
+
+                bool hasMore = root.TryGetProperty("hasMore", out var moreEl) && moreEl.ValueKind == JsonValueKind.True;
+                if (!hasMore || dataEl.GetArrayLength() < pageSize)
+                    break;
+                offset += pageSize;
+            }
+        }
+        catch { }
+
+        if (totalCount < tracks.Count) totalCount = tracks.Count;
+        return (tracks, totalCount, usedSize, maxSize);
+    }
+
+    private static long ReadLongFlexible(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v)) return 0;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long n)) return n;
+        if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out long s)) return s;
+        return 0;
+    }
+
+    public async Task<bool> ToggleCollectAlbumAsync(long albumId, bool collect, CancellationToken ct = default)
+    {
+        if (!CurrentUser.IsLoggedIn || albumId <= 0)
+            return false;
+        try
+        {
+            var path = collect ? "/weapi/album/sub" : "/weapi/album/unsub";
+            using var doc = await PostWeApiAsync(path, new { id = albumId }, ct);
             return doc.RootElement.TryGetProperty("code", out var c) && c.GetInt32() == 200;
         }
         catch
@@ -1400,6 +1581,66 @@ public class NeteaseApiClient : IDisposable
             Fee = el.TryGetProperty("fee", out var feeEl) && feeEl.ValueKind == JsonValueKind.Number ? feeEl.GetInt32() : 0,
             Index = index
         };
+    }
+
+    private readonly Dictionary<long, (long StartMs, long EndMs)?> _chorusCache = new();
+
+    /// <summary>获取网易云官方歌曲副歌（高潮）起止时间戳（毫秒）。</summary>
+    public async Task<(long StartMs, long EndMs)?> GetSongChorusAsync(long songId, CancellationToken ct = default)
+    {
+        if (songId <= 0) return null;
+        lock (_chorusCache)
+        {
+            if (_chorusCache.TryGetValue(songId, out var cached))
+                return cached;
+        }
+
+        try
+        {
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["ids"] = $"[{songId}]"
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://music.163.com/api/song/chorus")
+            {
+                Content = content
+            };
+            req.Headers.TryAddWithoutValidation("Referer", "https://music.163.com/");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            JsonElement arr = default;
+            if (root.TryGetProperty("chorus", out var c1) && c1.ValueKind == JsonValueKind.Array && c1.GetArrayLength() > 0)
+                arr = c1;
+            else if (root.TryGetProperty("data", out var c2) && c2.ValueKind == JsonValueKind.Array && c2.GetArrayLength() > 0)
+                arr = c2;
+
+            (long StartMs, long EndMs)? result = null;
+            if (arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+            {
+                var first = arr[0];
+                long start = first.TryGetProperty("startTime", out var st) && st.ValueKind == JsonValueKind.Number ? st.GetInt64() : 0;
+                long end = first.TryGetProperty("endTime", out var et) && et.ValueKind == JsonValueKind.Number ? et.GetInt64() : 0;
+                if (start > 0)
+                    result = (start, end);
+            }
+
+            lock (_chorusCache)
+            {
+                if (_chorusCache.Count >= 64)
+                    _chorusCache.Clear();
+                _chorusCache[songId] = result;
+            }
+            return result;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static string EnsureHttps(string url)

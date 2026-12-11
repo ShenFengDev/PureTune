@@ -28,10 +28,12 @@ public sealed class BassGaplessEngine : IDisposable
     private int _currentHandle;
     private TrackItem? _currentTrack;
     private double _currentDurationSec;
+    private bool _currentIsLocalFile;
 
     private int _nextHandle;
     private TrackItem? _nextTrack;
     private double _nextDurationSec;
+    private bool _nextIsLocalFile;
 
     private volatile bool _isPlaying;
     private volatile bool _isMuted;
@@ -41,6 +43,7 @@ public sealed class BassGaplessEngine : IDisposable
     public event Action<TrackItem>? GaplessAdvanced;
     public event Action<TrackItem, int>? TrackFinished;
     public event Action<TrackItem>? TrackEndedWithoutNext;
+    public event Action<TrackItem, TimeSpan>? StreamStalledOrDropped;
     public event Action<TrackItem, string, string>? PlaybackFailed;
 
     public BassGaplessEngine()
@@ -70,6 +73,7 @@ public sealed class BassGaplessEngine : IDisposable
     }
 
     public bool IsPlaying => _isPlaying;
+    public bool CurrentIsLocalFile => _currentIsLocalFile;
 
     public TimeSpan Position
     {
@@ -135,11 +139,11 @@ public sealed class BassGaplessEngine : IDisposable
 
         try
         {
-            // 极低内存网络缓冲配置（~200-350KB 环形缓冲，15% 预缓冲即起播）
-            Bass.Configure(Configuration.NetBufferLength, 4000);
-            Bass.Configure(Configuration.NetPreBuffer, 15);
-            Bass.Configure(Configuration.NetReadTimeOut, 15000);
-            Bass.Configure(Configuration.NetTimeOut, 10000);
+            // 抗弱网网络缓冲配置：15 秒环形缓冲（~1-2MB 内存）抗住 Wi-Fi 抖动，10% 预缓冲（~1.5s）快速起播
+            Bass.Configure(Configuration.NetBufferLength, 15000);
+            Bass.Configure(Configuration.NetPreBuffer, 10);
+            Bass.Configure(Configuration.NetReadTimeOut, 30000);
+            Bass.Configure(Configuration.NetTimeOut, 15000);
             Bass.NetAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
             Bass.Configure(Configuration.UpdatePeriod, 15);
             Bass.Configure(Configuration.PlaybackBufferLength, 120);
@@ -277,6 +281,7 @@ public sealed class BassGaplessEngine : IDisposable
             _nextHandle = newHandle;
             _nextTrack = track;
             _nextDurationSec = newDur;
+            _nextIsLocalFile = isLocalFile;
         }
 
         if (oldNext != 0)
@@ -314,12 +319,14 @@ public sealed class BassGaplessEngine : IDisposable
                 {
                     hitHandle = _nextHandle;
                     hitDur = _nextDurationSec;
+                    bool hitLocal = _nextIsLocalFile;
                     _nextHandle = 0;
                     _nextTrack = null;
                     _nextDurationSec = 0;
+                    _nextIsLocalFile = false;
 
                     oldCur = _currentHandle;
-                    AttachAsCurrentLocked(hitHandle, track, hitDur, startPlaying);
+                    AttachAsCurrentLocked(hitHandle, track, hitDur, hitLocal, startPlaying);
                 }
             }
 
@@ -366,7 +373,22 @@ public sealed class BassGaplessEngine : IDisposable
         {
             long bytePos = Bass.ChannelSeconds2Bytes(newHandle, pos.TotalSeconds);
             if (bytePos > 0)
-                Bass.ChannelSetPosition(newHandle, bytePos, PositionFlags.Bytes);
+            {
+                // HTTP 流刚打开时后台尚未缓冲到目标字节，直接 ChannelSetPosition 会返回 false 并从 00:00 播起。
+                // 在接入混音器前短暂等待下载到达目标位置（每 40ms 探测一次，最长 6 秒，可随时取消），确保零 00:00 漏音精准续播！
+                bool positioned = Bass.ChannelSetPosition(newHandle, bytePos, PositionFlags.Bytes);
+                if (!positioned && !isLocalFile)
+                {
+                    var deadline = Environment.TickCount64 + 12000;
+                    while (!positioned && Environment.TickCount64 < deadline && !ct.IsCancellationRequested && !_disposed)
+                    {
+                        try { await Task.Delay(50, ct).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { break; }
+
+                        positioned = Bass.ChannelSetPosition(newHandle, bytePos, PositionFlags.Bytes);
+                    }
+                }
+            }
         }
 
         int prevCur = 0;
@@ -381,7 +403,7 @@ public sealed class BassGaplessEngine : IDisposable
                 _nextTrack = null;
                 _nextDurationSec = 0;
             }
-            AttachAsCurrentLocked(newHandle, track, newDur, startPlaying);
+            AttachAsCurrentLocked(newHandle, track, newDur, isLocalFile, startPlaying);
         }
 
         if (prevCur != 0) FreeChannelDetached(prevCur);
@@ -391,7 +413,7 @@ public sealed class BassGaplessEngine : IDisposable
         return true;
     }
 
-    private void AttachAsCurrentLocked(int handle, TrackItem track, double durationSec, bool startPlaying)
+    private void AttachAsCurrentLocked(int handle, TrackItem track, double durationSec, bool isLocalFile, bool startPlaying)
     {
         if (_currentHandle != 0)
             BassMix.MixerRemoveChannel(_currentHandle);
@@ -399,6 +421,7 @@ public sealed class BassGaplessEngine : IDisposable
         _currentHandle = handle;
         _currentTrack = track;
         _currentDurationSec = durationSec;
+        _currentIsLocalFile = isLocalFile;
         _isPlaying = startPlaying;
 
         var flags = BassFlags.MixerChanNoRampin | BassFlags.AutoFree;
@@ -421,57 +444,91 @@ public sealed class BassGaplessEngine : IDisposable
         TrackItem? finishedTrack = null;
         int finishedSecs = 0;
         TrackItem? promotedTrack = null;
+        TrackItem? droppedTrack = null;
+        double droppedPosSec = 0;
 
         lock (_lock)
         {
             if (channel != _currentHandle || _disposed)
                 return;
 
-            finishedTrack = _currentTrack;
-            finishedSecs = (int)Math.Max(0, _currentDurationSec);
+            // 关键：区分“真正播完”与“弱网断流导致提前 EOF”
+            long posBytes = BassMix.ChannelGetPosition(channel, PositionFlags.Bytes);
+            double posSec = posBytes >= 0 ? Bass.ChannelBytes2Seconds(channel, posBytes) : 0;
+            bool isPrematureNetworkDrop = !_currentIsLocalFile
+                && _currentDurationSec > 10.0
+                && posSec < (_currentDurationSec - 3.5);
 
-            if (_nextHandle != 0 && _nextTrack != null)
+            if (isPrematureNetworkDrop)
             {
-                int nextH = _nextHandle;
-                var nextT = _nextTrack;
-                double nextD = _nextDurationSec;
-
-                _nextHandle = 0;
-                _nextTrack = null;
-                _nextDurationSec = 0;
-
-                // 关键：在同一个 Mixtime 回调里将下一首直接拼进混音器！
-                // 严禁调用 ChannelSetPosition(_mixer, 0) 以免丢弃当前曲目最后几十毫秒的缓冲尾部！
-                if (BassMix.MixerAddChannel(_mixer, nextH, BassFlags.MixerChanNoRampin | BassFlags.AutoFree))
-                {
-                    BassMix.ChannelSetSync(nextH, SyncFlags.End | SyncFlags.Mixtime, 0, _mixtimeEndProc, IntPtr.Zero);
-                    _currentHandle = nextH;
-                    _currentTrack = nextT;
-                    _currentDurationSec = nextD;
-                    _isPlaying = true;
-                    promotedTrack = nextT;
-                }
-                else
-                {
-                    Bass.StreamFree(nextH);
-                    _currentHandle = 0;
-                    _currentTrack = null;
-                    _currentDurationSec = 0;
-                    _isPlaying = false;
-                }
-            }
-            else
-            {
+                droppedTrack = _currentTrack;
+                droppedPosSec = Math.Max(0, posSec);
                 _currentHandle = 0;
                 _currentTrack = null;
                 _currentDurationSec = 0;
+                _currentIsLocalFile = false;
                 _isPlaying = false;
+            }
+            else
+            {
+                finishedTrack = _currentTrack;
+                finishedSecs = (int)Math.Max(0, _currentDurationSec);
+
+                if (_nextHandle != 0 && _nextTrack != null)
+                {
+                    int nextH = _nextHandle;
+                    var nextT = _nextTrack;
+                    double nextD = _nextDurationSec;
+                    bool nextLocal = _nextIsLocalFile;
+
+                    _nextHandle = 0;
+                    _nextTrack = null;
+                    _nextDurationSec = 0;
+                    _nextIsLocalFile = false;
+
+                    // 关键：在同一个 Mixtime 回调里将下一首直接拼进混音器！
+                    // 严禁调用 ChannelSetPosition(_mixer, 0) 以免丢弃当前曲目最后几十毫秒的缓冲尾部！
+                    if (BassMix.MixerAddChannel(_mixer, nextH, BassFlags.MixerChanNoRampin | BassFlags.AutoFree))
+                    {
+                        BassMix.ChannelSetSync(nextH, SyncFlags.End | SyncFlags.Mixtime, 0, _mixtimeEndProc, IntPtr.Zero);
+                        _currentHandle = nextH;
+                        _currentTrack = nextT;
+                        _currentDurationSec = nextD;
+                        _currentIsLocalFile = nextLocal;
+                        _isPlaying = true;
+                        promotedTrack = nextT;
+                    }
+                    else
+                    {
+                        Bass.StreamFree(nextH);
+                        _currentHandle = 0;
+                        _currentTrack = null;
+                        _currentDurationSec = 0;
+                        _currentIsLocalFile = false;
+                        _isPlaying = false;
+                    }
+                }
+                else
+                {
+                    _currentHandle = 0;
+                    _currentTrack = null;
+                    _currentDurationSec = 0;
+                    _currentIsLocalFile = false;
+                    _isPlaying = false;
+                }
             }
         }
 
         // 所有 UI 事件投递到线程池，绝不阻塞原生音频混音线程
         ThreadPool.QueueUserWorkItem(_ =>
         {
+            if (droppedTrack != null)
+            {
+                DiagnosticLogger.Warn("BASS", $"Premature network drop at {droppedPosSec:F1}s: {droppedTrack.Name}");
+                StreamStalledOrDropped?.Invoke(droppedTrack, TimeSpan.FromSeconds(droppedPosSec));
+                return;
+            }
+
             if (finishedTrack != null)
                 TrackFinished?.Invoke(finishedTrack, finishedSecs);
 
@@ -572,6 +629,21 @@ public sealed class BassGaplessEngine : IDisposable
             }
             catch { }
         });
+    }
+
+    public bool TryGetSpectrum(float[] fft128)
+    {
+        int m = _mixer;
+        if (m == 0 || fft128 == null || fft128.Length < 128)
+            return false;
+        try
+        {
+            return Bass.ChannelGetData(m, fft128, (int)DataFlags.FFT256) > 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public void Dispose()
