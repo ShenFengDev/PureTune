@@ -1591,12 +1591,14 @@ public partial class MainWindow : Window
         bool discover = !roam && _activeViewKey == "discover";
         bool daily = !roam && (_activeViewKey == "daily_recommend" || _activeViewKey == "qq_daily_recommend");
         bool cloudDisk = !roam && _activeViewKey == "cloud_disk";
+        bool localMusic = !roam && _activeViewKey == "local_music";
         bool stats = !roam && _activeViewKey == "listening_stats";
 
         SetNavActive(NavDiscoverBtn, NavDiscoverIndicator, NavDiscoverText, discover);
         SetNavActive(NavDailyBtn, NavDailyIndicator, NavDailyText, daily);
         SetNavActive(NavRoamBtn, NavRoamIndicator, NavRoamText, roam);
         SetNavActive(NavCloudDiskBtn, NavCloudDiskIndicator, NavCloudDiskText, cloudDisk);
+        SetNavActive(NavLocalMusicBtn, NavLocalMusicIndicator, NavLocalMusicText, localMusic);
         SetNavActive(NavStatsBtn, NavStatsIndicator, NavStatsText, stats);
 
         // 窄图标栏同步高亮选中底色与左侧绯红小条
@@ -1604,9 +1606,11 @@ public partial class MainWindow : Window
         SetNavActive(CompactDailyBtn, CompactDailyIndicator, null, daily);
         SetNavActive(CompactRoamBtn, CompactRoamIndicator, null, roam);
         SetNavActive(CompactCloudDiskBtn, CompactCloudDiskIndicator, null, cloudDisk);
+        SetNavActive(CompactLocalMusicBtn, CompactLocalMusicIndicator, null, localMusic);
+        UpdateLocalMusicVisibility();
 
         // 同步侧边栏（含收起态窄栏）歌单选中高亮与左侧绯红竖条
-        bool isPlaylistView = !roam && !discover && !daily && !cloudDisk && !stats;
+        bool isPlaylistView = !roam && !discover && !daily && !cloudDisk && !localMusic && !stats;
         var activePl = isPlaylistView
             ? (UserPlaylistsList?.SelectedItem as PlaylistItem ?? FavPlaylistsList?.SelectedItem as PlaylistItem)
             : null;
@@ -2318,6 +2322,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         if (sender is FrameworkElement fe && fe.Tag is ArtistRef artist)
         {
+            if (artist.IsLocal) return;
             if (!string.IsNullOrEmpty(artist.ExternalId))
                 await OpenQQArtistProfileAsync(artist.ExternalId, artist.Name);
             else
@@ -2330,6 +2335,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         if (sender is FrameworkElement fe && fe.Tag is ArtistRef artist)
         {
+            if (artist.IsLocal) return;
             if (_isLyricsViewOpen)
                 CloseLyricsView_Click(this, new RoutedEventArgs());
 
@@ -2362,6 +2368,7 @@ public partial class MainWindow : Window
 
     private async Task OpenAlbumFromTrackAsync(TrackItem track)
     {
+        if (track.IsLocal) return;
         if (string.IsNullOrWhiteSpace(track.Album))
             return;
 
@@ -2447,6 +2454,7 @@ public partial class MainWindow : Window
 
     private async Task OpenArtistProfileAsync(TrackItem track)
     {
+        if (track.IsLocal) return;
         var artistName = string.IsNullOrWhiteSpace(track.PrimaryArtistName)
             ? track.Artists.Split(" / ")[0].Trim()
             : track.PrimaryArtistName;
@@ -3711,7 +3719,7 @@ public partial class MainWindow : Window
             // 已经显示出来的曲目立刻刷新红心，不用切页
             SyncLikedFlags(_allTracksInView);
             SyncLikedFlags(_currentTracks);
-            if (_player.CurrentTrack is TrackItem cur)
+            if (_player.CurrentTrack is { Source: MusicSource.QQ } cur)
                 cur.IsLiked = _qqLikedExternalIds.Contains(cur.ExternalId);
         }
         catch
@@ -3969,12 +3977,13 @@ public partial class MainWindow : Window
             {
                 "daily_recommend" or "qq_daily_recommend" => "每日推荐",
                 "cloud_disk" => "音乐云盘",
+                "local_music" => "本地音乐",
                 "recent" => "最近播放",
                 "search" => "搜索结果",
                 var k when k.StartsWith("album_") || k.StartsWith("qq_album_") => "专辑",
                 _ => "歌单"
             };
-            ViewCategoryBadgeText.Text = $"{kind} · {srcTag}";
+            ViewCategoryBadgeText.Text = _activeViewKey == "local_music" ? "本地音乐 · 离线曲库" : $"{kind} · {srcTag}";
         }
         // 清空过滤框会触发 TextChanged → 140ms 后再整表重建一次，切页时等于白卡一下
         _suppressFilterRebuild = true;
@@ -4036,9 +4045,9 @@ public partial class MainWindow : Window
     private void SyncLikedFlags(IEnumerable<TrackItem> tracks)
     {
         foreach (var t in tracks)
-            t.IsLiked = t.Source == MusicSource.QQ
+            t.IsLiked = !t.IsLocal && (t.Source == MusicSource.QQ
                 ? _qqLikedExternalIds.Contains(t.ExternalId)
-                : _likedSongIds.Contains(t.Id);
+                : _likedSongIds.Contains(t.Id));
     }
 
     private void ReplaceCurrentTracks(List<TrackItem> tracks, bool animateReveal = false)
@@ -4113,12 +4122,13 @@ public partial class MainWindow : Window
         string cur = ViewSubtitleText.Text ?? string.Empty;
         if (cur.Contains("总时长", StringComparison.Ordinal)) return;
 
+        long maximumMs = TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerMillisecond;
         long totalMs = 0;
         for (int i = 0; i < tracks.Count; i++)
-            totalMs += Math.Max(0, tracks[i].DurationMs);
+            totalMs += Math.Min(Math.Max(0, tracks[i].DurationMs), maximumMs - totalMs);
         if (totalMs <= 0) return;
 
-        var ts = TimeSpan.FromMilliseconds(totalMs);
+        var ts = TimeSpan.FromTicks(totalMs * TimeSpan.TicksPerMillisecond);
         string durText = ts.TotalHours >= 1
             ? $"总时长 {(int)ts.TotalHours} 小时 {ts.Minutes} 分"
             : $"总时长 {Math.Max(1, (int)Math.Round(ts.TotalMinutes))} 分钟";
@@ -4249,6 +4259,7 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement fe || fe.Tag is not TrackItem track)
             return;
 
+        if (track.IsLocal) return;
         if (track.Source == MusicSource.QQ)
         {
             ShowToast("QQ 音乐暂不支持通过接口写入歌单");
@@ -4310,7 +4321,7 @@ public partial class MainWindow : Window
     private async void RowLikeBtn_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is not FrameworkElement fe || fe.Tag is not TrackItem track)
+        if (sender is not FrameworkElement fe || fe.Tag is not TrackItem track || track.IsLocal)
             return;
 
         if (track.Source == MusicSource.Netease && !_api.CurrentUser.IsLoggedIn)
@@ -4360,6 +4371,7 @@ public partial class MainWindow : Window
         if (track.Source == MusicSource.Netease)
             return await _api.ToggleLikeSongAsync(track.Id, targetLike);
 
+        if (track.IsLocal) return false;
         bool ok = await _qq.SetSongLikedAsync(-track.Id, 0, targetLike);
         if (ok)
         {
@@ -4433,7 +4445,7 @@ public partial class MainWindow : Window
     private async void BigLikeBtn_Click(object sender, RoutedEventArgs e)
     {
         var track = _player.CurrentTrack;
-        if (track == null) return;
+        if (track == null || track.IsLocal) return;
 
         if (track.Source == MusicSource.Netease && !_api.CurrentUser.IsLoggedIn)
         {
@@ -4480,7 +4492,9 @@ public partial class MainWindow : Window
 
     private void UpdateBigLikeVisual(TrackItem? track)
     {
-        bool liked = track != null && (_likedSongIds.Contains(track.Id) || track.IsLiked);
+        bool liked = track != null && !track.IsLocal && (track.IsLiked || (track.Source == MusicSource.Netease && _likedSongIds.Contains(track.Id)));
+        BigLikeBtn.IsEnabled = track?.IsLocal != true;
+        MiniLikeBtn.IsEnabled = track?.IsLocal != true;
         var key = liked ? "IconHeartFilledGeometry" : "IconHeartOutlineGeometry";
         var geom = Application.Current.Resources[key] as Geometry;
 
@@ -4548,7 +4562,8 @@ public partial class MainWindow : Window
         track.Source == MusicSource.Netease ? _api.SessionRevision : -1);
 
     // 也会在 BASS 锁/原生回调中执行：只读取原子修订号，不进入 Dispatcher 或 API 会话锁。
-    private bool IsPlaybackCurrent(PlaybackCacheKey key) => _playbackRevisions.IsCurrent(key, _api.SessionRevision);
+    private bool IsPlaybackCurrent(PlaybackCacheKey key) => _playbackRevisions.IsCurrent(key,
+        key.Source == MusicSource.Local ? -1 : _api.SessionRevision);
 
     private void OnNeteaseSessionChanged(long revision)
     {
@@ -4590,6 +4605,23 @@ public partial class MainWindow : Window
     private async Task<PlaybackResolution> ResolvePlayUrlAsync(TrackItem track, PlaybackCacheKey key, CancellationToken ct,
         bool forceRefresh = false)
     {
+        if (track.IsLocal)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!File.Exists(track.LocalFilePath))
+                return new(key, null, Error: "本地文件已移动或删除，请从新位置重新添加");
+            try
+            {
+                var localPath = Path.GetExtension(track.LocalFilePath).Equals(".ncm", StringComparison.OrdinalIgnoreCase)
+                    ? await _ncmAudio.GetPlayableFileAsync(track.LocalFilePath, ct)
+                    : track.LocalFilePath;
+                return new(key, localPath);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+            {
+                return new(key, null, Error: $"本地音频读取失败：{ex.Message}");
+            }
+        }
         if (!forceRefresh && _prefetchedUrl is { } cached && cached.Resolution.Key.IsTrack(track)
             && cached.Resolution.Key.Quality == key.Quality && IsPlaybackCurrent(cached.Resolution.Key)
             && DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(5))
@@ -4850,7 +4882,7 @@ public partial class MainWindow : Window
                 _player.StopImmediatelyForSwitch();
 
             TimeSpan? startPos = startPositionSeconds > 0.5 ? TimeSpan.FromSeconds(startPositionSeconds) : null;
-            if (_player.NetworkStreamingUnsupported)
+            if (!track.IsLocal && _player.NetworkStreamingUnsupported)
             {
                 if (!await PlayFromBufferAsync(track, cts, ct, startPos)) return;
             }
@@ -4865,10 +4897,15 @@ public partial class MainWindow : Window
                     },
                     async (value, token) =>
                     {
-                        bool started = await _player.PlayUrlAsync(track, value.Url!, isLocalFile: false,
+                        bool started = await _player.PlayUrlAsync(track, value.Url!, isLocalFile: track.IsLocal,
                             isValid: () => IsPlaybackCurrent(value.Key), cancellationToken: token, startPosition: startPos);
                         token.ThrowIfCancellationRequested();
                         if (started || !IsPlaybackCurrent(value.Key)) return value;
+                        if (track.IsLocal)
+                        {
+                            openFailed = true;
+                            return value with { Url = null };
+                        }
                         // 网络开流失败的本地缓冲也属于同一请求，避免错误事件另起流程覆盖新流。
                         var buffered = await PrepareBufferedPlaybackAsync(track, value, token);
                         token.ThrowIfCancellationRequested();
@@ -4949,7 +4986,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrEmpty(resolved.Url))
                 {
                     _prefetchedUrl = new(resolved, DateTime.UtcNow);
-                    _player.PreloadNextUrl(candidate, resolved.Url, isLocalFile: false,
+                    _player.PreloadNextUrl(candidate, resolved.Url, isLocalFile: candidate.IsLocal,
                         isValid: () => IsPlaybackCurrent(resolved.Key));
                     return;
                 }
@@ -4979,8 +5016,8 @@ public partial class MainWindow : Window
             await Task.Delay(600, cts.Token);
             if (!cts.IsCancellationRequested && revision == _prefetchRevision &&
                 ReferenceEquals(currentTrack, _player.CurrentTrack) &&
-                !_player.NetworkStreamingUnsupported && IsPlaybackCurrent(resolved.Key))
-                _player.PreloadNextUrl(next, resolved.Url, isLocalFile: false,
+                (next.IsLocal || !_player.NetworkStreamingUnsupported) && IsPlaybackCurrent(resolved.Key))
+                _player.PreloadNextUrl(next, resolved.Url, isLocalFile: next.IsLocal,
                     isValid: () => IsPlaybackCurrent(resolved.Key));
         }
         catch { }
@@ -5033,6 +5070,7 @@ public partial class MainWindow : Window
     private async Task<PlaybackResolution> PrepareBufferedPlaybackAsync(TrackItem track, PlaybackResolution resolved, CancellationToken ct,
         bool forceRefresh = false)
     {
+        if (track.IsLocal) return resolved;
         if (_bufferedAudio.TryGetValue(resolved.Key, out var cached) && File.Exists(cached.Path))
             return resolved with { Url = cached.Path, ActualQuality = cached.ActualQuality };
         if (_audioPrefetchTask is { } pending && _audioPrefetchKey == resolved.Key)
@@ -5086,8 +5124,11 @@ public partial class MainWindow : Window
             if (!openFailed) ShowToast(prepared.Error ?? $"《{track.Name}》缓冲失败，请检查网络");
             return false;
         }
-        _bufferedAudio[prepared.Key] = new(prepared.Url, prepared.ActualQuality);
-        TrimBufferedAudio(prepared.Key);
+        if (!track.IsLocal)
+        {
+            _bufferedAudio[prepared.Key] = new(prepared.Url, prepared.ActualQuality);
+            TrimBufferedAudio(prepared.Key);
+        }
         _actualQualityTrackId = track.Id;
         _actualQualitySource = track.Source;
         _actualTrackQuality = prepared.ActualQuality;
@@ -5117,6 +5158,7 @@ public partial class MainWindow : Window
         var currentTrack = _player.CurrentTrack;
         var next = _player.PeekNextTrack();
         if (next == null) return Task.CompletedTask;
+        if (next.IsLocal) return PrefetchNextTrackUrlAsync();
         var key = CapturePlaybackKey(next);
         var cached = _bufferedAudio.FirstOrDefault(pair => pair.Key.IsTrack(next) &&
             pair.Key.Quality == key.Quality && IsPlaybackCurrent(pair.Key) && File.Exists(pair.Value.Path));
@@ -5180,6 +5222,7 @@ public partial class MainWindow : Window
     /// <summary>弱网续连使用同一播放请求的准备与原生提交流程，保留断点并校验曲目、音质与会话。</summary>
     private async Task ReconnectCurrentTrackAsync(TrackItem track, TimeSpan resumePos)
     {
+        if (track.IsLocal) return;
         var parentCts = _playTrackCts;
         if (parentCts == null || IsStaleFallback(track, parentCts) || !_player.PlayWhenReady)
             return;
@@ -5304,7 +5347,7 @@ public partial class MainWindow : Window
     private async Task LoadArtworkAndAmbientAsync(TrackItem track, CancellationToken ct)
     {
         // Fast path 1: 0ms switch if 400px cover is already in RAM
-        var bmp = _imageCache.TryGetCached(track.CoverUrl, 400);
+        var bmp = track.IsLocal ? GetLocalMusicArtwork() : _imageCache.TryGetCached(track.CoverUrl, 400);
         if (bmp == null)
         {
             // Fast path 2: Immediately show already-loaded 64px list thumbnail on mini bar;
@@ -5532,10 +5575,12 @@ public partial class MainWindow : Window
 
     private async Task LoadLyricsAsync(TrackItem track, CancellationToken ct)
     {
-        var lines = track.Source == MusicSource.QQ
-            ? await _qq.GetLyricsAsync(track.ExternalId, track.Id < 0 ? -track.Id : 0, ct)
-            : await _api.GetLyricsAsync(track.Id, ct);
-        if (ct.IsCancellationRequested) return;
+        var lines = track.IsLocal
+            ? await LoadLocalLyricsAsync(track.LocalFilePath, ct)
+            : track.Source == MusicSource.QQ
+                ? await _qq.GetLyricsAsync(track.ExternalId, track.Id < 0 ? -track.Id : 0, ct)
+                : await _api.GetLyricsAsync(track.Id, ct);
+        if (ct.IsCancellationRequested || _lastUiTrack != (track.Source, track.Id)) return;
 
         _lyricsReleased = false;
         foreach (var line in lines)
@@ -6690,6 +6735,7 @@ public partial class MainWindow : Window
 
     private AudioQuality GetPreferredQuality(MusicSource source)
     {
+        if (source == MusicSource.Local) return AudioQuality.Standard;
         var q = source == MusicSource.QQ ? _settings.QQQuality : _settings.Quality;
         if (source == MusicSource.QQ && q == AudioQuality.Higher)
             return AudioQuality.ExHigh;
@@ -6699,6 +6745,13 @@ public partial class MainWindow : Window
     private void UpdateQualityBadgeTexts()
     {
         var curTrack = _player.CurrentTrack;
+        if (curTrack?.IsLocal == true)
+        {
+            BigQualityBadge.Content = "本地原音质";
+            BigQualityBadge.ToolTip = "按原文件音质播放";
+            RefreshQualitySettings();
+            return;
+        }
         var badgeSource = curTrack?.Source ?? _activeSource;
         var targetQuality = GetPreferredQuality(badgeSource);
         var displayQuality = (curTrack != null && _actualQualityTrackId == curTrack.Id && _actualQualitySource == curTrack.Source && _actualTrackQuality is { } actual)
@@ -6715,6 +6768,11 @@ public partial class MainWindow : Window
 
     private void QualityBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (ReferenceEquals(sender, BigQualityBadge) && _player.CurrentTrack?.IsLocal == true)
+        {
+            ShowToast("本地音乐按原文件音质播放");
+            return;
+        }
         if (sender is UIElement target)
         {
             QualityPopup.PlacementTarget = target;
@@ -9394,7 +9452,7 @@ public partial class MainWindow : Window
         {
             var prev = _player.CurrentTrack;
             int secs = (int)_player.Position.TotalSeconds;
-            if (prev != null && _scrobbledTrackId != prev.Id && secs >= 15)
+            if (prev is { Source: MusicSource.Netease } && _scrobbledTrackId != prev.Id && secs >= 15)
             {
                 _scrobbledTrackId = prev.Id;
                 long sourceId = _currentSourcePlaylistId;
@@ -9421,6 +9479,7 @@ public partial class MainWindow : Window
 
         try { SaveStartupCache(); } catch { }
 
+        _localImportCts?.Cancel();
         _reconnectCts?.Cancel();
         _reconnectCts?.Dispose();
         _chorusCts?.Cancel();
@@ -9443,6 +9502,7 @@ public partial class MainWindow : Window
         _peakMeter.Dispose();
         _taskbarPreview.Dispose();
         _player.Dispose();
+        _ncmAudio.Dispose();
         _api.SessionChanged -= OnNeteaseSessionChanged;
         _api.Dispose();
         _imageCache.Dispose();

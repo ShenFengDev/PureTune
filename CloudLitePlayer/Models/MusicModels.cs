@@ -92,7 +92,8 @@ public static class AudioQualityExtensions
 public enum MusicSource
 {
     Netease,
-    QQ
+    QQ,
+    Local
 }
 
 public enum PlayMode
@@ -110,6 +111,7 @@ public class ArtistRef
     /// <summary>QQ 音乐侧用来定位歌手的 mid（网易云为空字符串）。</summary>
     public string ExternalId { get; set; } = string.Empty;
     public bool HasTrailingSeparator { get; set; }
+    public bool IsLocal { get; set; }
 }
 
 /// <summary>听歌统计页里"最常听"的一行。</summary>
@@ -136,6 +138,9 @@ public class TrackItem : INotifyPropertyChanged
     public long Id { get; set; }
     /// <summary>曲目来源；Id 与 ExternalId 都只在各自来源内唯一。</summary>
     public MusicSource Source { get; set; } = MusicSource.Netease;
+    /// <summary>本地歌曲的原文件绝对路径；导入只建立索引，不复制音频。</summary>
+    public string LocalFilePath { get; set; } = string.Empty;
+    public bool IsLocal => Source == MusicSource.Local;
     /// <summary>源站自己的标识（QQ 音乐是 songmid），网易云曲目留空。</summary>
     public string ExternalId { get; set; } = string.Empty;
     /// <summary>QQ 音乐音频文件标识（file.media_mid，常与 songmid 不同，取直链必须用它）；网易云曲目留空。</summary>
@@ -162,6 +167,7 @@ public class TrackItem : INotifyPropertyChanged
             {
                 Id = i == 0 ? PrimaryArtistId : 0,
                 Name = name,
+                IsLocal = IsLocal,
                 HasTrailingSeparator = i < parts.Length - 1
             }).ToList();
             return _artistList;
@@ -187,7 +193,7 @@ public class TrackItem : INotifyPropertyChanged
     }
     public string ThumbCoverUrl => string.IsNullOrWhiteSpace(CoverUrl)
         ? string.Empty
-        : (Source == MusicSource.QQ
+        : (IsLocal ? CoverUrl : Source == MusicSource.QQ
             ? CoverUrl.Replace("R300x300", "R150x150", StringComparison.OrdinalIgnoreCase)
             : CoverUrl.Contains("param=", StringComparison.OrdinalIgnoreCase)
                 ? CoverUrl

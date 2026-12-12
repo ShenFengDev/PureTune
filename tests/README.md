@@ -8,6 +8,7 @@ dotnet run --project tests/ProtocolChecks/ProtocolChecks.csproj -c Release
 dotnet run --project tests/PlaybackChecks/PlaybackChecks.csproj -c Release
 dotnet run --project tests/UiChecks/UiChecks.csproj -c Release
 dotnet run --project tests/TaskbarChecks/TaskbarChecks.csproj -c Release
+dotnet run --project tests/LocalMusicChecks/LocalMusicChecks.csproj -c Release
 ```
 
 `ProtocolChecks` 使用内存 HTTP 处理器及注入的 DNS、连接工厂，覆盖七档网易云音质、EAPI 加密载荷和 PC 身份、经典接口实际发送的码率顺序、服务端降档、试听与限流、5xx 有限回退、超时与主动取消、二维码候选会话隔离及登录票据、资料刷新与会话轮换，以及音频域名、地址、连接与逐跳重定向校验。重连检查确认强制取链只失效目标曲目的全部档位，刷新前的在途响应不会回填缓存，QQ 直链每次重新申请 vkey。二维码检查还覆盖后台票据轮换与建码、轮询、资料提交交错，并确认退出登录或新建二维码仍使旧候选失效。检查不访问真实音乐服务或账号。
@@ -15,6 +16,10 @@ dotnet run --project tests/TaskbarChecks/TaskbarChecks.csproj -c Release
 `PlaybackChecks` 复用生产代码中的播放准备流程、缓存键、播放器服务和 BASS 引擎，仅替换 BASS 原生边界，并以屏障控制并发与 Dispatcher 事件。覆盖首播下载或原生开流期间的音质/会话变化及重新取链、按来源隔离同编号歌曲、缓存失效、等待引擎锁时取消或释放、过期 EOF 事件、模式/队列变化期间的在途预加载，以及换音质开流时最新暂停/恢复意图。上游合并检查另覆盖跨源下一首插入、心动模式、恢复进度、频谱、弱网提前 EOF 重连、过期重连与正常曲尾晋升。恢复交错检查覆盖断流后的退避期暂停/恢复、默认暂停淡出期再次播放、开流/定位期间切换音质对播放意图与断点的接管、用户定位替换旧重连、失败/取消保留最新断点，以及换曲、停止和无缝晋升时清除断点。这类检查验证状态和并发契约，真实设备的解码与声音表现仍需实机试听。
 
 `UiChecks` 加载生产 WPF 资源、XAML 控件和真实窗口方法，通过受控窗口夹具检查跨来源同编号歌曲的主标题、迷你标题和播放行高亮，以及同一身份的重复通知，并执行真实重连方法验证待开流意图、退避期暂停退出和拖动定位取消旧重连、使用新断点。它跳过应用启动、主窗口业务构造、Loaded 和 Closing，不创建 API、图片缓存或访问用户状态文件。
+
+`LocalMusicChecks` 在独立测试目录生成 WAV、FLAC、Vorbis OGG、AIFF、MPEG 和 NCM 音频容器夹具，直接调用生产导入与元数据读取代码。检查文件与递归文件夹导入、路径大小写与相对路径去重、重复子树扫描、稳定歌曲身份、标题/歌手/专辑/时长、失联条目保留、原文件不变、损坏与不支持文件跳过、并发导入、取消及保存失败的事务一致性。NCM 检查覆盖内嵌 MP3/FLAC 逐字节解码、可选元数据损坏、边界长度、缓存失效与并发复用、取消/源文件变化时清理，以及释放时仅删除实例缓存。它使用注入的 JSON 路径，不读取真实用户曲库，不初始化音频设备。
+
+`UiChecks` 另覆盖本地文件与 NCM 播放地址解析（MP3/FLAC 字节一致、原容器保留、损坏与取消）、音质与会话修订隔离、保存快照的路径往返、同名 LRC、本地页面导航、导入后列表更新、本地原音质提示及异常时长索引的总时长边界。可添加 `--render-local <绝对输出路径.png>` 导出受控测试数据的真实 XAML 页面图像；不运行应用启动逻辑，也不读取实际账号数据。
 
 `TaskbarChecks` 会打开并关闭临时 WPF 窗口，需要已解锁的 Windows 桌面及 DWM。它读取应用真实的播放/暂停图标资源并比较渲染像素，通过真实 HWND 消息观察原生 DWM 调用结果，覆盖封面切换、旧封面回调、三个按钮的回调、可见与最小化状态的缩略图和实时预览、100 次消息提交后的 GDI 句柄释放、重复释放和销毁后消息。缩略图尺寸按当前机器的 DWM 限制动态探测；实时预览窗口为 600px，以容纳生产服务提交的 400px 位图。统计 GDI 前会等待 WPF 延迟绘图资源完成释放。
 

@@ -293,7 +293,21 @@
                                             <ColumnDefinition Width="Auto"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        <WrapPanel x:Name="LocalMusicToolbar" Grid.Row="0" Grid.ColumnSpan="2" Visibility="Collapsed" Margin="0,0,0,12">
+                                            <Button x:Name="AddLocalFolderBtn" Content="从文件夹添加" Padding="16,8" Margin="0,0,10,0"
+                                                    Background="{DynamicResource ThemeSurfaceBrush}" Foreground="{DynamicResource ThemeTextPrimary}"
+                                                    Style="{StaticResource IconButtonStyle}" Click="AddLocalFolder_Click" ToolTip="扫描所选文件夹及其子文件夹"/>
+                                            <Button x:Name="AddLocalFilesBtn" Content="从文件添加" Padding="16,8" Margin="0,0,12,0"
+                                                    Background="{DynamicResource ThemeSurfaceBrush}" Foreground="{DynamicResource ThemeTextPrimary}"
+                                                    Style="{StaticResource IconButtonStyle}" Click="AddLocalFiles_Click" ToolTip="可一次选择多个音乐文件"/>
+                                            <TextBlock x:Name="LocalMusicImportStatus" FontSize="11.5" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource ThemeTextSecondary}" Visibility="Collapsed" TextWrapping="Wrap"/>
+                                        </WrapPanel>
+                                        <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal">
                                             <Button x:Name="PlayAllBtn" Style="{StaticResource AccentButtonStyle}" Padding="20,8"
                                                     Click="PlayAllBtn_Click">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -323,7 +337,7 @@
                                         </StackPanel>
 
                                         <!-- In-Playlist Instant Search Box (Same row, right-aligned) -->
-                                        <Border x:Name="PlaylistFilterBorder" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                        <Border x:Name="PlaylistFilterBorder" Grid.Row="1" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center"
                                                 Width="250" Height="34" CornerRadius="17"
                                                 Background="{DynamicResource ThemeSurfaceBrush}" BorderBrush="{DynamicResource ThemeBorderBrush}" BorderThickness="1">
                                             <Grid>
@@ -1343,8 +1357,22 @@
                                                 <Border.Clip>
                                                     <RectangleGeometry Rect="0,0,36,36" RadiusX="7" RadiusY="7"/>
                                                 </Border.Clip>
-                                                <Image helpers:AsyncImage.DecodeSize="72" helpers:AsyncImage.Url="{Binding CoverUrl}"
-                                                       Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality"/>
+                                                <Grid>
+                                                    <TextBlock Text="♫" FontSize="23" Foreground="#C3B9F0" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsLocal}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                    <Image helpers:AsyncImage.DecodeSize="72" helpers:AsyncImage.Url="{Binding CoverUrl}"
+                                                           Stretch="UniformToFill" RenderOptions.BitmapScalingMode="LowQuality"/>
+                                                </Grid>
                                             </Border>
                                             <Grid Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center">
                                                 <Grid.ColumnDefinitions>
@@ -1455,7 +1483,16 @@
                                                 </Button>
                                                 <!-- Add to Playlist (Delicate 1.35px thin-stroke plus) -->
                                                 <Button Width="24" Height="24" Margin="3,0,4,0" ToolTip="收藏到歌单" Tag="{Binding}"
-                                                        Style="{StaticResource IconButtonStyle}" Click="RowAddToPlaylistBtn_Click">
+                                                        Click="RowAddToPlaylistBtn_Click">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsLocal}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
                                                     <Canvas Width="14" Height="14">
                                                         <Path Data="M 7,3 L 7,11 M 3,7 L 11,7"
                                                               Stroke="{DynamicResource ThemeIconFill}" StrokeThickness="1.35"
@@ -1465,7 +1502,16 @@
                                             </StackPanel>
                                             <!-- Like / Heart -->
                                             <Button Width="26" Height="26" ToolTip="收藏 / 取消收藏" Tag="{Binding}"
-                                                    Style="{StaticResource IconButtonStyle}" Click="RowLikeBtn_Click">
+                                                    Click="RowLikeBtn_Click">
+                                                <Button.Style>
+                                                    <Style TargetType="Button" BasedOn="{StaticResource IconButtonStyle}">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsLocal}" Value="True">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
                                                 <Viewbox Width="13.5" Height="13.5">
                                                     <Path>
                                                         <Path.Style>
@@ -1491,6 +1537,16 @@
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
                         </ListBox>
+
+                        <StackPanel x:Name="LocalMusicEmptyState" Grid.Row="2" Visibility="Collapsed" IsHitTestVisible="False"
+                                    HorizontalAlignment="Center" VerticalAlignment="Top" Margin="16,48,16,100">
+                            <TextBlock Text="把喜欢的音乐留在身边" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"
+                                       Foreground="{DynamicResource ThemeTextPrimary}"/>
+                            <TextBlock Text="点击上方“从文件夹添加”或“从文件添加”开始导入" FontSize="13" Margin="0,12,0,0" TextWrapping="Wrap" TextAlignment="Center"
+                                       Foreground="{DynamicResource ThemeTextSecondary}"/>
+                            <TextBlock Text="支持 NCM、MP3、FLAC、WAV、OGG、AIFF 等格式 · 文件保留在原位置" FontSize="11.5" Margin="0,8,0,0" TextWrapping="Wrap" TextAlignment="Center"
+                                       Foreground="{DynamicResource ThemeTextSecondary}"/>
+                        </StackPanel>
 
                         <!-- Zero-Allocation Skeleton Loading Placeholder (Prevents stale list flash & layout jump) -->
                         <StackPanel x:Name="TrackListSkeleton" Grid.Row="2" Visibility="Collapsed" IsHitTestVisible="False" Margin="0,4,6,0" Opacity="0.65">
@@ -1823,6 +1879,16 @@
                                             <Path Stroke="{DynamicResource ThemeTextPrimary}" StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                                                   Data="M 6.8,18.2 L 17.6,18.2 A 3.6,3.6 0 0 0 18.2,11.1 A 5.2,5.2 0 0 0 8.1,9.3 A 4.1,4.1 0 0 0 6.8,18.2 Z"/>
                                         </Canvas>
+                                    </Viewbox>
+                                </Grid>
+                            </Button>
+                            <Button x:Name="CompactLocalMusicBtn" Width="46" Height="36" Margin="0,1" Padding="0" HorizontalAlignment="Center" ToolTip="本地音乐"
+                                    Style="{StaticResource NavButtonStyle}" Click="NavLocalMusic_Click">
+                                <Grid Width="46" Height="36">
+                                    <Border x:Name="CompactLocalMusicIndicator" Width="3" Height="16" CornerRadius="1.5" Margin="3,0,0,0"
+                                            Background="{DynamicResource ThemeAccentBrush}" HorizontalAlignment="Left" VerticalAlignment="Center" Opacity="0"/>
+                                    <Viewbox Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Path Stroke="{DynamicResource ThemeTextPrimary}" StrokeThickness="1.5" StrokeLineJoin="Round" Data="M3,5 L9,5 L11,7 L21,7 L21,19 L3,19 Z M14,10 L14,15 M14,10 L18,9 L18,14 M14,15 C14,17 10,17 10,15 C10,13 14,13 14,15 M18,14 C18,16 14,16 14,14 C14,12 18,12 18,14"/>
                                     </Viewbox>
                                 </Grid>
                             </Button>
@@ -2161,6 +2227,23 @@
                                     </Canvas>
                                 </Viewbox>
                                 <TextBlock x:Name="NavCloudDiskText" Grid.Column="2" Text="音乐云盘" FontSize="13" Foreground="{DynamicResource ThemeTextPrimary}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                            </Grid>
+                        </Button>
+
+                        <Button x:Name="NavLocalMusicBtn" Height="38" Padding="0" Margin="10,1,10,1" HorizontalContentAlignment="Stretch"
+                                ToolTip="本地音乐" Style="{StaticResource NavButtonStyle}" Click="NavLocalMusic_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="40"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="NavLocalMusicIndicator" Grid.Column="0" Width="3" Height="18" CornerRadius="1.5"
+                                        Background="{DynamicResource ThemeAccentBrush}" HorizontalAlignment="Left" VerticalAlignment="Center" Opacity="0"/>
+                                <Viewbox Grid.Column="1" Width="19" Height="19" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <Path Stroke="{DynamicResource ThemeTextPrimary}" StrokeThickness="1.5" StrokeLineJoin="Round" Data="M3,5 L9,5 L11,7 L21,7 L21,19 L3,19 Z M14,10 L14,15 M14,10 L18,9 L18,14 M14,15 C14,17 10,17 10,15 C10,13 14,13 14,15 M18,14 C18,16 14,16 14,14 C14,12 18,12 18,14"/>
+                                </Viewbox>
+                                <TextBlock x:Name="NavLocalMusicText" Grid.Column="2" Text="本地音乐" FontSize="13" Foreground="{DynamicResource ThemeTextPrimary}" VerticalAlignment="Center" Margin="6,0,0,0"/>
                             </Grid>
                         </Button>
 

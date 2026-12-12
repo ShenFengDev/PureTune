@@ -33,6 +33,11 @@ public partial class MainWindow
             SettingsQualityStatusText.Text = "两个音源分别保存偏好，重新打开后继续使用。";
             return;
         }
+        if (track.IsLocal)
+        {
+            SettingsQualityStatusText.Text = "本地音乐 · 按原文件音质播放";
+            return;
+        }
         string source = track.Source == MusicSource.QQ ? "QQ 音乐" : "网易云音乐";
         string actual = _actualQualityTrackId == track.Id && _actualQualitySource == track.Source && _actualTrackQuality is { } quality
             ? quality.ToDisplayName(track.Source) : "待音源确认";

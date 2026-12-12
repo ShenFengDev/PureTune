@@ -14,13 +14,19 @@ internal sealed class PlaybackRevisions
 {
     private int _netease;
     private int _qq;
+    private int _local;
 
-    public int Get(MusicSource source) => source == MusicSource.QQ
-        ? Volatile.Read(ref _qq) : Volatile.Read(ref _netease);
+    public int Get(MusicSource source) => source switch
+    {
+        MusicSource.QQ => Volatile.Read(ref _qq),
+        MusicSource.Local => Volatile.Read(ref _local),
+        _ => Volatile.Read(ref _netease)
+    };
 
     public void Advance(MusicSource source)
     {
         if (source == MusicSource.QQ) Interlocked.Increment(ref _qq);
+        else if (source == MusicSource.Local) Interlocked.Increment(ref _local);
         else Interlocked.Increment(ref _netease);
     }
 

@@ -9,13 +9,13 @@ using CloudLitePlayer;
 using CloudLitePlayer.Models;
 using CloudLitePlayer.Services;
 
-internal static class Program
+internal static partial class Program
 {
     private const BindingFlags InstanceMembers = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private static int _checks;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         try
         {
@@ -46,12 +46,32 @@ internal static class Program
             Run(nameof(CheckTrackChanges), CheckTrackChanges);
             Run(nameof(CheckZeroTrackChanges), CheckZeroTrackChanges);
             Run(nameof(CheckPlaybackOrderChanged), CheckPlaybackOrderChanged);
+            Run(nameof(CheckLocalResolution), CheckLocalResolution);
+            Run(nameof(CheckNcmResolution), CheckNcmResolution);
+            Run(nameof(CheckLocalPlaybackKey), CheckLocalPlaybackKey);
+            Run(nameof(CheckLocalSnapshots), CheckLocalSnapshots);
+            Run(nameof(CheckLocalLyrics), CheckLocalLyrics);
+            Run(nameof(CheckLocalMusicPage), CheckLocalMusicPage);
+            Run(nameof(CheckLocalDurationBounds), CheckLocalDurationBounds);
+            if (args.Length == 2 && args[0] == "--render-local")
+            {
+                try { RenderLocalMusicPage(args[1]); }
+                catch (Exception error)
+                {
+                    ++failures;
+                    Console.Error.WriteLine($"FAIL RenderLocalMusicPage: {error}");
+                }
+            }
+            else if (args.Length != 0)
+            {
+                throw new ArgumentException("Usage: UiChecks [--render-local OUTPUT.png]");
+            }
             if (failures != 0)
             {
                 Console.Error.WriteLine($"UI checks failed ({failures} groups, {_checks} assertions passed).");
                 return 1;
             }
-            Console.WriteLine($"UI checks passed ({_checks} assertions): real MainWindow XAML, source + ID highlighting and titles, duplicate identity, ID zero, prefetch invalidation and reconnect transport; no Loaded/Closing, playback, or music HTTP clients.");
+            Console.WriteLine($"UI checks passed ({_checks} assertions): real MainWindow XAML, playback identity/reconnect and local/NCM resolution, key isolation, snapshots, lyrics, navigation/import, duration bounds; no Loaded/Closing, playback, music HTTP clients or user application data.");
             return 0;
         }
         catch (Exception error)
@@ -314,6 +334,18 @@ internal static class Program
                 Set(Window, "_settings", new AppSettings());
                 Set(Window, "_likedSongIds", new HashSet<long>());
                 Set(Window, "_allTracksInView", new List<TrackItem>());
+                Set(Window, "_currentTracks", new List<TrackItem>());
+                Set(Window, "_localMusicTracks", new List<TrackItem>());
+                Set(Window, "_lyrics", new List<LyricLine>());
+                Set(Window, "_qqLikedExternalIds", new HashSet<string>());
+                Set(Window, "_createdPlaylists", new System.Collections.ObjectModel.ObservableCollection<PlaylistItem>());
+                Set(Window, "_favPlaylists", new System.Collections.ObjectModel.ObservableCollection<PlaylistItem>());
+                Set(Window, "_artistAlbums", new System.Collections.ObjectModel.ObservableCollection<AlbumItem>());
+                Set(Window, "_artistTopSongs9", new System.Collections.ObjectModel.ObservableCollection<TrackItem>());
+                Set(Window, "_navHistory", new Stack<Func<Task>>());
+                Set(Window, "_activeViewKey", string.Empty);
+                Set(Window, "_monitorRefreshHz", 60);
+                Set(Window, "_playbackRevisions", Activator.CreateInstance(Field(Window, "_playbackRevisions").FieldType, nonPublic: true));
                 Set(Window, "_initializingSettings", true);
                 Set(Window, "_syncingVolume", true);
                 Set(Window, "_suppressFilterRebuild", true);
@@ -367,7 +399,10 @@ internal static class Program
         {
             // 不 Close/Shutdown，不触发产品的会话、最近播放、设置持久化退出路径。
             foreach (var field in typeof(MainWindow).GetFields(InstanceMembers))
+            {
                 if (field.GetValue(Window) is DispatcherTimer timer) timer.Stop();
+                if (field.GetValue(Window) is CancellationTokenSource source) source.Cancel();
+            }
             _preview?.Dispose();
             _preview = null;
             _player.Dispose();
