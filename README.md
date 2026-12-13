@@ -10,7 +10,7 @@ PureTune 是一款专为追求**极致低资源占用、流畅动效与原生质
 ## 界面预览
 
 ### 雅致红白主页
-![PureTune 主页](docs/screenshots/home.jpg)
+![PureTune 主页](docs/screenshots/home.png)
 
 | 沉浸式双语歌词页 | 纯享封面模式 |
 | :---: | :---: |
